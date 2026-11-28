@@ -85,7 +85,7 @@ optimizer runs on the GPU, tested against the CPU.
 | Fusion | `@p.fuse` compiles your own element-wise functions, losses or whole blocks (`p.fx` ops) into generated kernels, with gradients to any order (`prometheus.compiler`) |
 | Attention | `p.set_attention_backend("auto" \| "math" \| "flash")`; flash keeps memory linear in the sequence length |
 | Data loading | `p.prefetch(batches)` uploads the next batch on a second stream |
-| Diagnostics | `p.cuda_profile()`, `p.cuda_launch_counts()`, `p.cuda_memory_stats()` |
+| Diagnostics | `p.cuda_profile()`, `p.cuda_launch_counts()`, `p.cuda_memory_stats()` (`peak_requested` counts bytes as PyTorch does), `p.cuda_peak_snapshot()` with `PROMETHEUS_MEM_SNAPSHOT=1` |
 
 ```python
 @p.fuse
@@ -113,6 +113,23 @@ One training step, ms, against PyTorch 2.15 (with flash attention) on an A100, r
 
 Behind: the plain RNN (cuDNN's persistent kernel); bf16 is within 2% of `torch.compile`.
 On a GTX 970 (PyTorch 2.14 eager): GPT 16.9 vs 18.9 ms, CNN 4.4 vs 5.2, RNN 2.3 vs 3.5, LSTM and GRU even.
+
+A full training run, the same 16M-parameter GPT (4×256, GPT-2 tokenizer) trained by both from
+identical weights, batches and AdamW settings: WikiText-2, 3,000 steps of 32×256 tokens, bf16, A100
+([examples/train_gpt_compare.py](examples/train_gpt_compare.py)):
+
+| | Validation loss | Tokens/s | Wall time | Peak memory |
+|---|---|---|---|---|
+| Prometheus | **4.101** | **287k** | **88 s** | 9.5 GB |
+| PyTorch eager | 4.101 | 267k | 95 s | 5.3 GB |
+
+The two loss curves agree to 0.002 at every evaluation. The memory column is each allocator's peak over
+the run; counted as requested bytes, one step peaks at 5.5 GB against PyTorch's 5.3
+([tests/profile_memory.py](tests/profile_memory.py)), and our allocator fragments over long runs.
+
+A 1.01B-parameter GPT (2048 wide, 18 layers, RoPE, context 1024) pretrains on FineWeb on one A100 80 GB at
+19k tokens/s (37% MFU, 35 GB), in resumable sessions on Modal
+([examples/pretrain_gpt.py](examples/pretrain_gpt.py), [tests/modal_pretrain.py](tests/modal_pretrain.py)).
 
 On the CPU (Ryzen AI 7 350, MKL, against PyTorch 2.15 on the same machine; ms, forward +
 backward, [tests/bench_ops.py](tests/bench_ops.py) and the `bench_gpu_*.py --device cpu` steps):
@@ -179,6 +196,10 @@ NVRTC and cuBLAS, Turing onward with CUDA 13; bfloat16 and TF32 on compute
 | [lm_tiktoken.py](examples/lm_tiktoken.py) | Token-level language model |
 | [gpt_shakespeare.py](examples/gpt_shakespeare.py) | Full GPT: RoPE, AdamW, cosine schedule, KV cache |
 | [maml_sine.py](examples/maml_sine.py) | MAML through `p.grad(..., create_graph=True)` |
+| [train_gpt_compare.py](examples/train_gpt_compare.py) | The same GPT trained by Prometheus and PyTorch side by side; saves both |
+| [gpt_generate.py](examples/gpt_generate.py) / [gpt_chat.py](examples/gpt_chat.py) | Text from a saved GPT, on the command line or in a window |
+| [pretrain_gpt.py](examples/pretrain_gpt.py) | Pretraining on FineWeb in resumable sessions (checkpoints, warmup-stable-decay schedule) |
+| [plot_training.py](examples/plot_training.py) | An offline dashboard of a run: loss, learning rate, speed, progress, the model diagram |
 
 ## Layout
 

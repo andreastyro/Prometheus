@@ -433,6 +433,7 @@ PYBIND11_MODULE(_C, m) {
               py::dict d;
               d["in_use"] = s.in_use;
               d["peak"] = s.peak;
+              d["peak_requested"] = s.peak_requested;
               d["cached"] = s.cached;
               d["device_free"] = s.device_free;
               d["device_total"] = s.device_total;
@@ -440,6 +441,8 @@ PYBIND11_MODULE(_C, m) {
           }, "GPU memory in bytes: held by tensors (in_use, peak since reset), idle in the cache, "
              "and free / total on the device.");
     m.def("cuda_reset_peak_memory", &cuda::reset_peak_memory);
+    m.def("cuda_peak_snapshot", &cuda::peak_snapshot,
+          "With PROMETHEUS_MEM_SNAPSHOT=1: sizes (bytes) of the GPU allocations live at the peak, largest first.");
     m.def("cuda_empty_cache", &cuda::empty_cache, "Return idle cached GPU memory to the driver.");
     m.def("cuda_device_count", &cuda::device_count);
     m.def("cuda_set_device", &cuda::set_device, py::arg("index"),

@@ -147,11 +147,53 @@ def _n_params(m):
     except: return 0
 
 def _fmt(n):
+    if n >= 1_000_000_000: return f'{n/1_000_000_000:.2f}B'
     if n >= 1_000_000: return f'{n/1_000_000:.1f}M'
     if n >= 1_000:     return f'{n/1_000:.1f}K'
     return str(n) if n > 0 else '—'
 
+class _Count:
+    """Stands in for a parameter tensor: only its size is drawn."""
+    def __init__(self, n, shape=None):
+        self.n, self.shape = n, shape or [n]
+    def num_el(self):
+        return self.n
+
+
+def _stand_in(type_name, n_params, **attrs):
+    """An object the diagram draws like a layer of `type_name` (for models
+    whose layers live in C++, such as GPT, and so are not Python attributes)."""
+    cls = type(type_name, (), {'forward': lambda self, *a: None,
+                               'parameters': lambda self: [_Count(n_params)] if n_params else []})
+    obj = cls()
+    for k, v in attrs.items():
+        setattr(obj, k, v)
+    return obj
+
+
+def _gpt_layers(model):
+    """GPT's structure from its sizes and parameter list: token (and position)
+    embedding, the blocks, the final LayerNorm, the output head tied to the
+    token embedding."""
+    V, E, L = model.vocab_size_, model.embed_dim_, model.num_layers_
+    sizes = [t.num_el() for t in model.parameters()]
+    tok = V * E
+    pos = 0 if model.rope_ else model.max_seq_len_ * E
+    final_ln = 2 * E
+    per_block = (sum(sizes) - tok - pos - final_ln) // max(1, L)
+    out = [('tok_emb', _stand_in('Embedding', tok, embed_dim=E))]
+    if pos:
+        out.append(('pos_emb', _stand_in('Embedding', pos, embed_dim=E)))
+    out += [('block%d' % i, _stand_in('TransformerBlock', per_block)) for i in range(L)]
+    out.append(('ln_f', _stand_in('LayerNorm', final_ln)))
+    # the head reuses the token embedding's weights: drawn, not counted again
+    out.append(('head (tied)', _stand_in('Linear', 0, weights=_Count(0, [E, V]))))
+    return out
+
+
 def _collect(model):
+    if all(hasattr(model, a) for a in ('vocab_size_', 'embed_dim_', 'num_layers_')):
+        return _gpt_layers(model)
     # A Prometheus Model keeps its children in _layers as ordered (name, layer)
     # pairs, which is exact and already in forward order. Prefer it: the
     # attribute walk below only finds layers that happen to be bound to a named

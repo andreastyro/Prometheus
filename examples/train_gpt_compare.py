@@ -27,7 +27,11 @@ import numpy as np
 ap = argparse.ArgumentParser()
 ap.add_argument("--lib", choices=["both", "prometheus", "torch"], default="both")
 ap.add_argument("--device", choices=["cuda", "cpu"], default=None, help="default: cuda when available")
-ap.add_argument("--data", help="a UTF-8 text file (default: Tiny Shakespeare)")
+ap.add_argument("--data", help="a UTF-8 text file, or a folder with train.txt and valid.txt (e.g. data/wikitext-2); default: Tiny Shakespeare")
+ap.add_argument("--data-url", help="download the text from here instead (e.g. TinyStories)")
+ap.add_argument("--data-mb", type=float, default=0, help="with --data-url: only the first this-many MB")
+ap.add_argument("--save", action="store_true", help="save both trained models (and a text sample from each)")
+ap.add_argument("--sample-tokens", type=int, default=120)
 ap.add_argument("--embed", type=int, default=256)
 ap.add_argument("--heads", type=int, default=4)
 ap.add_argument("--layers", type=int, default=4)
@@ -54,11 +58,41 @@ os.makedirs(args.out, exist_ok=True)
 
 
 # ── data: tokens, a train / validation split, the batch order ──────────────
+def encode(text):
+    try:
+        import tiktoken
+    except ImportError:
+        print("(tiktoken not installed: bytes as tokens)")
+        return np.frombuffer(text.encode("utf-8"), dtype=np.uint8).astype(np.int64)
+    enc = tiktoken.get_encoding("gpt2")
+    # in parallel, by chunks of lines (tiktoken releases the GIL)
+    lines = text.splitlines(keepends=True)
+    chunks = ["".join(lines[i:i + 20000]) for i in range(0, len(lines), 20000)]
+    return np.fromiter((t for c in enc.encode_ordinary_batch(chunks, num_threads=8) for t in c), dtype=np.int64)
+
+
 def tokens():
-    cache = os.path.join(args.out, "tokens_%s.npy" % ("custom" if args.data else "shakespeare"))
+    """(train, validation) token ids."""
+    if args.data and os.path.isdir(args.data):           # the dataset's own split
+        parts = [encode(open(os.path.join(args.data, f), encoding="utf-8").read())
+                 for f in ("train.txt", "valid.txt")]
+        return parts[0], parts[1]
+    tag = "url%d" % int(args.data_mb) if args.data_url else ("custom" if args.data else "shakespeare")
+    cache = os.path.join(args.out, "tokens_%s.npy" % tag)
     if os.path.exists(cache) and not args.data:
-        return np.load(cache)
-    if args.data:
+        ids = np.load(cache)
+        return ids[:int(0.9 * len(ids))], ids[int(0.9 * len(ids)):]
+    if args.data_url:
+        req = urllib.request.Request(args.data_url)
+        if args.data_mb:
+            req.add_header("Range", "bytes=0-%d" % int(args.data_mb * 2 ** 20))
+        t0 = time.time()
+        with urllib.request.urlopen(req) as r:
+            raw = r.read()
+        text = raw.decode("utf-8", errors="ignore")
+        text = text[:text.rfind("\n") + 1] if args.data_mb else text      # no half line at the cut
+        print("downloaded %.0f MB in %.0f s" % (len(raw) / 2 ** 20, time.time() - t0), flush=True)
+    elif args.data:
         text = open(args.data, encoding="utf-8").read()
     else:
         path = os.path.join(args.out, "tinyshakespeare.txt")
@@ -66,20 +100,13 @@ def tokens():
             url = "https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt"
             urllib.request.urlretrieve(url, path)
         text = open(path, encoding="utf-8").read()
-    try:
-        import tiktoken
-        ids = np.array(tiktoken.get_encoding("gpt2").encode_ordinary(text), dtype=np.int64)
-    except ImportError:
-        print("(tiktoken not installed: bytes as tokens)")
-        ids = np.frombuffer(text.encode("utf-8"), dtype=np.uint8).astype(np.int64)
+    ids = encode(text)
     np.save(cache, ids)
-    return ids
+    return ids[:int(0.9 * len(ids))], ids[int(0.9 * len(ids)):]
 
 
-ids = tokens()
-VOCAB = 50257 if ids.max() > 255 else 256
-split = int(0.9 * len(ids))
-train_ids, val_ids = ids[:split], ids[split:]
+train_ids, val_ids = tokens()
+VOCAB = 50257 if train_ids.max() > 255 else 256
 
 
 def batches(data, n, seed):
@@ -156,7 +183,19 @@ def run_prometheus():
     def peak_mb():
         return p.cuda_memory_stats()["peak"] / 2 ** 20 if dev == "cuda" else float("nan")
 
-    return train("prometheus", step, evaluate, sync, peak_mb)
+    def next_logits(ctx):
+        p.set_grad_enabled(False)
+        try:
+            out = model.forward(T(np.array([ctx[-args.seq:]], dtype=np.int64)))
+            return np.array(out.to(p.float32).numpy()).reshape(-1, VOCAB)[-1]
+        finally:
+            p.set_grad_enabled(True)
+
+    def save(path):
+        p.save_model(path + ".safetensors", params)
+        return path + ".safetensors"
+
+    return train("prometheus", step, evaluate, sync, peak_mb, next_logits, save)
 
 
 # ── PyTorch: the same model, its weights copied from Prometheus's ───────────
@@ -245,11 +284,38 @@ def run_torch():
     def peak_mb():
         return torch.cuda.max_memory_allocated() / 2 ** 20 if dev == "cuda" else float("nan")
 
-    return train("torch", step, evaluate, sync, peak_mb)
+    def next_logits(ctx):
+        with torch.no_grad():
+            out = model(T(np.array([ctx[-args.seq:]], dtype=np.int64)))
+        return out.float()[0, -1].cpu().numpy()
+
+    def save(path):
+        torch.save(model.state_dict(), path + ".pt")
+        return path + ".pt"
+
+    return train("torch", step, evaluate, sync, peak_mb, next_logits, save)
 
 
 # ── the loop both share ─────────────────────────────────────────────────────
-def train(name, step, evaluate, sync, peak_mb):
+def sample(next_logits, n, seed):
+    """n tokens after a fixed prompt, temperature 0.8, top-40: the same random draws for both."""
+    rng = np.random.default_rng(seed)
+    try:
+        import tiktoken
+        enc = tiktoken.get_encoding("gpt2") if VOCAB == 50257 else None
+    except ImportError:
+        enc = None
+    prompt = "Once upon a time"
+    ctx = list(enc.encode_ordinary(prompt)) if enc else list(prompt.encode())
+    for _ in range(n):
+        z = next_logits(ctx).astype(np.float64) / 0.8
+        top = np.argpartition(z, -40)[-40:]
+        w = np.exp(z[top] - z[top].max())
+        ctx.append(int(top[rng.choice(len(top), p=w / w.sum())]))
+    return enc.decode(ctx) if enc else bytes(ctx).decode("utf-8", errors="replace")
+
+
+def train(name, step, evaluate, sync, peak_mb, next_logits=None, save=None):
     print("\n== %s ==" % name, flush=True)
     log = {"lib": name, "train": [], "val": [], "args": vars(args), "params": n_params}
     t_start = time.perf_counter()
@@ -274,6 +340,12 @@ def train(name, step, evaluate, sync, peak_mb):
     sync()
     log["seconds"] = time.perf_counter() - t_start
     log["peak_mb"] = peak_mb()
+    if args.save and save is not None:
+        log["saved"] = save(os.path.join(args.out, "gpt_%s" % name))
+        print("saved %s" % log["saved"], flush=True)
+    if args.save and next_logits is not None:
+        log["sample"] = sample(next_logits, args.sample_tokens, 99)
+        print("sample:\n%s\n" % log["sample"], flush=True)
     with open(os.path.join(args.out, "%s.json" % name), "w") as f:
         json.dump(log, f)
     return log

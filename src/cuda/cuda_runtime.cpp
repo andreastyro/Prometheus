@@ -170,6 +170,34 @@ void*                         g_async_pool = nullptr;
 int                           g_async = -1;               // -1: not decided yet
 size_t                        g_pool_bytes = 0;
 size_t                        g_in_use = 0, g_peak = 0;   // bytes handed to tensors
+// the bytes tensors asked for (no size-class rounding or larger reused
+// blocks): what PyTorch's max_memory_allocated reports. With
+// PROMETHEUS_MEM_SNAPSHOT=1 the sizes live at that peak are kept.
+size_t                        g_req = 0, g_req_peak = 0;
+int                           g_snap_on = -1;
+unordered_map<CUdeviceptr, size_t> g_req_live;
+vector<size_t>                g_snapshot;
+
+void note_alloc(CUdeviceptr p, size_t n) {           // under g_pool_mu
+    g_req += n;
+    if (g_snap_on < 0) {
+        const char* e = getenv("PROMETHEUS_MEM_SNAPSHOT");
+        g_snap_on = e && *e && *e != '0';
+    }
+    if (g_snap_on) g_req_live[p] = n;
+    if (g_req > g_req_peak) {
+        g_req_peak = g_req;
+        if (g_snap_on) {
+            g_snapshot.clear();
+            for (auto& kv : g_req_live) g_snapshot.push_back(kv.second);
+        }
+    }
+}
+
+void note_free(CUdeviceptr p, size_t n) {            // under g_pool_mu
+    g_req -= min(g_req, n);
+    if (g_snap_on == 1) g_req_live.erase(p);
+}
 int                           g_device_index = -1;        // -1: not chosen yet
 mutex                         g_pool_mu;
 
@@ -643,6 +671,7 @@ void* alloc(size_t nbytes) {
             }
             g_in_use += b;
             g_peak = max(g_peak, g_in_use);
+            note_alloc(p, nbytes);
             return (void*)p;
         }
         if (use_async()) {
@@ -652,7 +681,8 @@ void* alloc(size_t nbytes) {
                 g_live[p] = b;
                 g_in_use += b;
                 g_peak = max(g_peak, g_in_use);
-                return (void*)p;
+                note_alloc(p, nbytes);
+            return (void*)p;
             }
         }
         // the smallest cached block of this class or larger, up to twice the
@@ -668,6 +698,7 @@ void* alloc(size_t nbytes) {
             g_live[p] = got;
             g_in_use += got;
             g_peak = max(g_peak, g_in_use);
+            note_alloc(p, nbytes);
             return (void*)p;
         }
     }
@@ -697,12 +728,14 @@ void* alloc(size_t nbytes) {
     g_live[p] = b;
     g_in_use += b;
     g_peak = max(g_peak, g_in_use);
-    return (void*)p;
+    note_alloc(p, nbytes);
+            return (void*)p;
 }
 
 void free(void* ptr, size_t nbytes) noexcept {
     if (!ptr) return;
     lock_guard<mutex> lock(g_pool_mu);
+    note_free((CUdeviceptr)ptr, nbytes);
     const size_t b = bucket(nbytes);
     auto own = g_owner.find((CUdeviceptr)ptr);
     if (own != g_owner.end()) {
@@ -736,6 +769,7 @@ MemoryStats memory_stats() {
         lock_guard<mutex> lock(g_pool_mu);
         s.in_use = g_in_use;
         s.peak = g_peak;
+        s.peak_requested = g_req_peak;
         s.cached = g_pool_bytes;
         if (g_async == 1 && g.d.cuMemPoolGetAttribute) {
             unsigned long long reserved = 0;
@@ -758,6 +792,15 @@ std::string allocator_name() {
 void reset_peak_memory() {
     lock_guard<mutex> lock(g_pool_mu);
     g_peak = g_in_use;
+    g_req_peak = g_req;
+    g_snapshot.clear();
+}
+
+std::vector<std::size_t> peak_snapshot() {
+    lock_guard<mutex> lock(g_pool_mu);
+    auto v = g_snapshot;
+    sort(v.rbegin(), v.rend());
+    return v;
 }
 
 int device_count() {

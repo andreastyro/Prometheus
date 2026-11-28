@@ -37,7 +37,12 @@ image = (
 app = modal.App("prometheus-gpu", image=image)
 
 
-@app.function(gpu="A100", timeout=3600)
+# outputs that outlive the container (training runs: --out /runs/...);
+# fetch with  modal volume get prometheus-runs <path> <local dir>
+runs = modal.Volume.from_name("prometheus-runs", create_if_missing=True)
+
+
+@app.function(gpu="A100", timeout=3 * 3600, volumes={"/runs": runs})
 def run(bench: bool = True, rounds: int = 2, compile_: bool = True, wide: bool = False,
         graphs: bool = False, script: str = "", suites: bool = True) -> str:
     import glob
@@ -87,6 +92,7 @@ def run(bench: bool = True, rounds: int = 2, compile_: bool = True, wide: bool =
         step("safetensors (GPU tensors too)", [sys.executable, "tests/test_safetensors.py"])
     if script:
         step(script, [sys.executable] + script.split(), everything=True)
+        runs.commit()                                 # whatever it wrote under /runs
     if bench:
         cmd = [sys.executable, "tests/bench_gpu_all.py", "--rounds", str(rounds)]
         if compile_:

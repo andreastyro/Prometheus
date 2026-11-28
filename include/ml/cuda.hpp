@@ -64,9 +64,13 @@ void  empty_cache();
 /// mark since the last reset), idle in the cache, and free on the device.
 struct MemoryStats {
     std::size_t in_use = 0, peak = 0, cached = 0, device_free = 0, device_total = 0;
+    std::size_t peak_requested = 0;   // bytes asked for, before size classes (PyTorch's measure)
 };
 MemoryStats memory_stats();
 void reset_peak_memory();
+/// With PROMETHEUS_MEM_SNAPSHOT=1: the sizes of the allocations live at the
+/// requested-bytes peak, largest first.
+std::vector<std::size_t> peak_snapshot();
 
 /// GPUs the driver can see.
 int  device_count();
