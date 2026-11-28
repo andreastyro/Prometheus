@@ -71,14 +71,36 @@ def shard_name(i, split="train"):
     return "fineweb_%s_%06d.bin" % (split, i)
 
 
+_fetch_locks = {}
+_fetch_guard = threading.Lock()
+
+
 def fetch(name):
+    """The shard's path, downloading it first if needed. One download per shard:
+    the training loop reaching a shard the prefetch thread is still fetching
+    waits for it (two downloads of one file raced on the rename and crashed a
+    session). Retries a failed download."""
     path = os.path.join(args.data, name)
-    if not os.path.exists(path):
-        t0 = time.time()
-        urllib.request.urlretrieve(URL % name, path + ".part")
-        os.replace(path + ".part", path)
-        print("downloaded %s (%.0f MB, %.0f s)" % (name, os.path.getsize(path) / 2 ** 20, time.time() - t0),
-              flush=True)
+    with _fetch_guard:
+        lock = _fetch_locks.setdefault(name, threading.Lock())
+    with lock:
+        for attempt in range(5):
+            if os.path.exists(path):
+                return path
+            part = "%s.part%d" % (path, threading.get_ident())
+            t0 = time.time()
+            try:
+                urllib.request.urlretrieve(URL % name, part)
+                os.replace(part, path)
+                print("downloaded %s (%.0f MB, %.0f s)" % (name, os.path.getsize(path) / 2 ** 20, time.time() - t0),
+                      flush=True)
+            except Exception as e:  # noqa: BLE001
+                print("download of %s failed (%s), retrying" % (name, e), flush=True)
+                if os.path.exists(part):
+                    os.remove(part)
+                time.sleep(10 * (attempt + 1))
+        if not os.path.exists(path):
+            raise RuntimeError("could not download " + name)
     return path
 
 
