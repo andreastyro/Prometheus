@@ -1,0 +1,298 @@
+"""Train the same GPT with Prometheus and with PyTorch, head to head.
+
+Both start from the same weights (Prometheus initialises, PyTorch copies
+them), read the same batches in the same order, and use the same optimiser
+(AdamW), learning-rate schedule (warm-up, cosine), gradient clipping and
+precision. Each logs training and validation loss, tokens/s and peak memory,
+and writes a JSON log; the end prints the two side by side.
+
+    python examples/train_gpt_compare.py --steps 2000                 # both, on the GPU
+    python examples/train_gpt_compare.py --smoke                       # a few steps, CPU
+    python examples/train_gpt_compare.py --lib prometheus --amp bf16   # one of them
+
+Default model (GPT-2 tokenizer, vocab 50257): embed 256, 4 heads, 4 layers,
+context 256 -- about 16M parameters, most of them the tied token embedding.
+Data: a text file (--data), else Tiny Shakespeare, downloaded once.
+"""
+import argparse
+import json
+import math
+import os
+import sys
+import time
+import urllib.request
+
+import numpy as np
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--lib", choices=["both", "prometheus", "torch"], default="both")
+ap.add_argument("--device", choices=["cuda", "cpu"], default=None, help="default: cuda when available")
+ap.add_argument("--data", help="a UTF-8 text file (default: Tiny Shakespeare)")
+ap.add_argument("--embed", type=int, default=256)
+ap.add_argument("--heads", type=int, default=4)
+ap.add_argument("--layers", type=int, default=4)
+ap.add_argument("--seq", type=int, default=256)
+ap.add_argument("--batch", type=int, default=16)
+ap.add_argument("--steps", type=int, default=2000)
+ap.add_argument("--lr", type=float, default=1e-3)
+ap.add_argument("--warmup", type=int, default=100)
+ap.add_argument("--weight-decay", type=float, default=0.1)
+ap.add_argument("--clip", type=float, default=1.0)
+ap.add_argument("--amp", choices=["none", "bf16"], default="none")
+ap.add_argument("--eval-every", type=int, default=200)
+ap.add_argument("--eval-batches", type=int, default=20)
+ap.add_argument("--log-every", type=int, default=50)
+ap.add_argument("--seed", type=int, default=1337)
+ap.add_argument("--out", default="runs", help="folder for the logs, the data cache and the shared initial weights")
+ap.add_argument("--smoke", action="store_true", help="a tiny model for a few steps on the CPU: checks the pipeline")
+args = ap.parse_args()
+if args.smoke:
+    args.embed, args.heads, args.layers, args.seq, args.batch = 64, 4, 2, 64, 4
+    args.steps, args.warmup, args.eval_every, args.eval_batches, args.log_every = 40, 5, 20, 3, 10
+    args.device = args.device or "cpu"
+os.makedirs(args.out, exist_ok=True)
+
+
+# ── data: tokens, a train / validation split, the batch order ──────────────
+def tokens():
+    cache = os.path.join(args.out, "tokens_%s.npy" % ("custom" if args.data else "shakespeare"))
+    if os.path.exists(cache) and not args.data:
+        return np.load(cache)
+    if args.data:
+        text = open(args.data, encoding="utf-8").read()
+    else:
+        path = os.path.join(args.out, "tinyshakespeare.txt")
+        if not os.path.exists(path):
+            url = "https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt"
+            urllib.request.urlretrieve(url, path)
+        text = open(path, encoding="utf-8").read()
+    try:
+        import tiktoken
+        ids = np.array(tiktoken.get_encoding("gpt2").encode_ordinary(text), dtype=np.int64)
+    except ImportError:
+        print("(tiktoken not installed: bytes as tokens)")
+        ids = np.frombuffer(text.encode("utf-8"), dtype=np.uint8).astype(np.int64)
+    np.save(cache, ids)
+    return ids
+
+
+ids = tokens()
+VOCAB = 50257 if ids.max() > 255 else 256
+split = int(0.9 * len(ids))
+train_ids, val_ids = ids[:split], ids[split:]
+
+
+def batches(data, n, seed):
+    """n batches of (inputs, targets), [batch, seq] each: the same for both libraries."""
+    rng = np.random.default_rng(seed)
+    for _ in range(n):
+        starts = rng.integers(0, len(data) - args.seq - 1, args.batch)
+        x = np.stack([data[s:s + args.seq] for s in starts])
+        y = np.stack([data[s + 1:s + args.seq + 1] for s in starts])
+        yield x, y
+
+
+def lr_at(step):
+    if step < args.warmup:
+        return args.lr * (step + 1) / args.warmup
+    t = (step - args.warmup) / max(1, args.steps - args.warmup)
+    return args.lr * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * t)))
+
+
+# ── the shared starting point: Prometheus initialises, the weights are saved ─
+import prometheus as p  # noqa: E402
+
+dev = args.device or ("cuda" if p.cuda_available() else "cpu")
+p.Tensor.manual_seed(args.seed)
+init_model = p.GPT(VOCAB, args.seq, args.embed, args.heads, args.layers)
+init = [np.array(t.numpy()).reshape(t.shape) for t in init_model.parameters()]
+n_params = sum(int(np.prod(a.shape)) for a in init)
+print("model: vocab %d, embed %d, %d heads, %d layers, context %d -- %.1fM parameters; %d train / %d val tokens"
+      % (VOCAB, args.embed, args.heads, args.layers, args.seq, n_params / 1e6, len(train_ids), len(val_ids)))
+print("device %s, batch %d x %d, %d steps, AdamW lr %g, %s" % (dev, args.batch, args.seq, args.steps, args.lr,
+                                                                 "bf16 autocast" if args.amp == "bf16" else "float32"))
+
+
+# ── Prometheus ──────────────────────────────────────────────────────────────
+def run_prometheus():
+    p.Tensor.manual_seed(args.seed)
+    model = p.GPT(VOCAB, args.seq, args.embed, args.heads, args.layers)
+    if dev == "cuda":
+        model.cuda()
+    params = model.parameters()
+    opt = p.AdamW(params, args.lr, 0.9, 0.95, 1e-8, args.weight_decay)
+    amp = p.bfloat16 if args.amp == "bf16" else None
+
+    def T(a, flat=False):
+        t = p.Tensor([a.size] if flat else list(a.shape), a.reshape(-1).astype(np.float64).tolist(), p.int64)
+        return t.cuda() if dev == "cuda" else t
+
+    def loss_of(x, y):
+        if amp is not None:
+            with p.autocast(amp):
+                return p.cross_entropy_sparse_seq(model.forward(T(x)), T(y, True))
+        return p.cross_entropy_sparse_seq(model.forward(T(x)), T(y, True))
+
+    def sync():
+        if dev == "cuda":
+            p.cuda_synchronize()
+
+    def evaluate():
+        p.set_grad_enabled(False)
+        try:
+            return float(np.mean([loss_of(x, y).item() for x, y in batches(val_ids, args.eval_batches, 7)]))
+        finally:
+            p.set_grad_enabled(True)
+
+    def step(i, x, y):
+        opt.lr = lr_at(i)
+        opt.zero_grad()
+        loss = loss_of(x, y)
+        loss.backward()
+        p.clip_grad_norm(params, args.clip, return_norm=False)
+        opt.step()
+        return loss
+
+    def peak_mb():
+        return p.cuda_memory_stats()["peak"] / 2 ** 20 if dev == "cuda" else float("nan")
+
+    return train("prometheus", step, evaluate, sync, peak_mb)
+
+
+# ── PyTorch: the same model, its weights copied from Prometheus's ───────────
+def run_torch():
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+
+    E, H, L, S = args.embed, args.heads, args.layers, args.seq
+    device = torch.device(dev)
+
+    class Block(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.n1, self.n2 = nn.LayerNorm(E), nn.LayerNorm(E)
+            self.q, self.k, self.v, self.o = (nn.Linear(E, E, bias=False) for _ in range(4))
+            self.f1, self.f2 = nn.Linear(E, 4 * E), nn.Linear(4 * E, E)
+
+        def forward(self, x):
+            b, s, e = x.shape
+            y = self.n1(x)
+            q, k, v = (m(y).view(b, s, H, e // H).transpose(1, 2) for m in (self.q, self.k, self.v))
+            y = F.scaled_dot_product_attention(q, k, v, is_causal=True).transpose(1, 2).reshape(b, s, e)
+            x = x + self.o(y)
+            return x + self.f2(F.gelu(self.f1(self.n2(x)), approximate="tanh"))
+
+    class GPT(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.tok, self.pos = nn.Embedding(VOCAB, E), nn.Embedding(S, E)
+            self.blocks = nn.ModuleList(Block() for _ in range(L))
+            self.ln = nn.LayerNorm(E)
+
+        def forward(self, i):
+            x = self.tok(i) + self.pos(torch.arange(i.shape[1], device=i.device))
+            for b in self.blocks:
+                x = b(x)
+            return self.ln(x) @ self.tok.weight.t()          # tied to the token embedding
+
+    model = GPT()
+    # Prometheus's parameter order: tok, pos; per block W_q W_k W_v W_o ([in, out]),
+    # norm1 gamma / beta, norm2 gamma / beta, ff1 W / b, ff2 W / b; final norm gamma / beta
+    it = iter(init)
+    with torch.no_grad():
+        model.tok.weight.copy_(torch.tensor(next(it)))
+        model.pos.weight.copy_(torch.tensor(next(it)))
+        for b in model.blocks:
+            for lin in (b.q, b.k, b.v, b.o):
+                lin.weight.copy_(torch.tensor(next(it)).t())
+            b.n1.weight.copy_(torch.tensor(next(it))); b.n1.bias.copy_(torch.tensor(next(it)))
+            b.n2.weight.copy_(torch.tensor(next(it))); b.n2.bias.copy_(torch.tensor(next(it)))
+            b.f1.weight.copy_(torch.tensor(next(it)).t()); b.f1.bias.copy_(torch.tensor(next(it)))
+            b.f2.weight.copy_(torch.tensor(next(it)).t()); b.f2.bias.copy_(torch.tensor(next(it)))
+        model.ln.weight.copy_(torch.tensor(next(it))); model.ln.bias.copy_(torch.tensor(next(it)))
+    model.to(device)
+    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, betas=(0.9, 0.95), eps=1e-8,
+                            weight_decay=args.weight_decay)
+    amp = args.amp == "bf16"
+
+    def T(a):
+        return torch.tensor(a, device=device)
+
+    def loss_of(x, y):
+        with torch.autocast(dev, dtype=torch.bfloat16, enabled=amp):
+            logits = model(T(x))
+        return F.cross_entropy(logits.float().view(-1, VOCAB), T(y).view(-1))
+
+    def sync():
+        if dev == "cuda":
+            torch.cuda.synchronize()
+
+    def evaluate():
+        with torch.no_grad():
+            return float(np.mean([loss_of(x, y).item() for x, y in batches(val_ids, args.eval_batches, 7)]))
+
+    def step(i, x, y):
+        for g in opt.param_groups:
+            g["lr"] = lr_at(i)
+        opt.zero_grad(set_to_none=True)
+        loss = loss_of(x, y)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), args.clip)
+        opt.step()
+        return loss
+
+    def peak_mb():
+        return torch.cuda.max_memory_allocated() / 2 ** 20 if dev == "cuda" else float("nan")
+
+    return train("torch", step, evaluate, sync, peak_mb)
+
+
+# ── the loop both share ─────────────────────────────────────────────────────
+def train(name, step, evaluate, sync, peak_mb):
+    print("\n== %s ==" % name, flush=True)
+    log = {"lib": name, "train": [], "val": [], "args": vars(args), "params": n_params}
+    t_start = time.perf_counter()
+    t_mark, tokens_mark = t_start, 0
+    log["val"].append((0, evaluate()))
+    print("step %5d  val %.4f" % (0, log["val"][-1][1]), flush=True)
+    t_start = t_mark = time.perf_counter()
+    for i, (x, y) in enumerate(batches(train_ids, args.steps, args.seed)):
+        loss = step(i, x, y)
+        tokens_mark += x.size
+        if (i + 1) % args.log_every == 0 or i + 1 == args.steps:
+            value = loss.item()                       # one sync per log line, not per step
+            now = time.perf_counter()
+            tps = tokens_mark / (now - t_mark)
+            log["train"].append((i + 1, value, tps))
+            print("step %5d  train %.4f  %8.0f tokens/s" % (i + 1, value, tps), flush=True)
+            t_mark, tokens_mark = time.perf_counter(), 0
+        if (i + 1) % args.eval_every == 0 or i + 1 == args.steps:
+            log["val"].append((i + 1, evaluate()))
+            print("step %5d  val %.4f" % (i + 1, log["val"][-1][1]), flush=True)
+            t_mark = time.perf_counter()
+    sync()
+    log["seconds"] = time.perf_counter() - t_start
+    log["peak_mb"] = peak_mb()
+    with open(os.path.join(args.out, "%s.json" % name), "w") as f:
+        json.dump(log, f)
+    return log
+
+
+logs = []
+if args.lib in ("both", "prometheus"):
+    logs.append(run_prometheus())
+if args.lib in ("both", "torch"):
+    logs.append(run_torch())
+
+print("\n| | final train | final val | best val | tokens/s (median) | wall s | peak MB |")
+print("|---|---|---|---|---|---|---|")
+for lg in logs:
+    tps = sorted(t for _, _, t in lg["train"][1:]) or [lg["train"][0][2]]
+    print("| %s | %.4f | %.4f | %.4f | %.0f | %.1f | %.0f |"
+          % (lg["lib"], lg["train"][-1][1], lg["val"][-1][1], min(v for _, v in lg["val"]),
+             tps[len(tps) // 2], lg["seconds"], lg["peak_mb"]))
+if len(logs) == 2:
+    d0 = abs(logs[0]["val"][0][1] - logs[1]["val"][0][1])
+    print("\nstarting validation loss differs by %.2e (same weights: should be ~1e-5)" % d0)
+sys.exit(0)

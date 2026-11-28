@@ -25,7 +25,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 image = (
     modal.Image.debian_slim(python_version="3.12")
     .apt_install("g++", "make")
-    .pip_install("numpy", "pybind11", "setuptools", "wheel", "torch")
+    .pip_install("numpy", "pybind11", "setuptools", "wheel", "torch", "tiktoken", "safetensors")
     .add_local_dir(
         ROOT, "/root/prometheus",
         ignore=["build", "build/**", ".git", ".git/**", "Testing", "Testing/**", "**/__pycache__",
