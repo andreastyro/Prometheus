@@ -37,12 +37,24 @@ static void gelu_arr(const float* x, float* y, int n) {
 }
 
 // y = x @ W + b,  W stored as [in, out] (Linear convention), single-row x [in]
+// y = x @ W + b for one token, W [in, out] row-major. Rows of W are read in
+// order (a column-at-a-time loop missed the cache on nearly every read: a 1B
+// model took seconds a token), output blocks split across cores.
 static void linear_arr(const float* x, float* y, const float* W, const float* b,
                         int in_dim, int out_dim) {
-    for (int o = 0; o < out_dim; o++) {
-        float sum = b ? b[o] : 0.0f;
-        for (int i = 0; i < in_dim; i++) sum += x[i] * W[i * out_dim + o];
-        y[o] = sum;
+    constexpr int BLK = 256;
+    const int nblk = (out_dim + BLK - 1) / BLK;
+    #pragma omp parallel for schedule(static) if((long long)in_dim * out_dim >= (1 << 18))
+    for (int ob = 0; ob < nblk; ob++) {
+        const int o0 = ob * BLK, o1 = std::min(out_dim, o0 + BLK);
+        float acc[BLK];
+        for (int o = o0; o < o1; o++) acc[o - o0] = b ? b[o] : 0.0f;
+        for (int i = 0; i < in_dim; i++) {
+            const float xi = x[i];
+            const float* w = W + (size_t)i * out_dim;
+            for (int o = o0; o < o1; o++) acc[o - o0] += xi * w[o];
+        }
+        for (int o = o0; o < o1; o++) y[o] = acc[o - o0];
     }
 }
 
@@ -391,6 +403,7 @@ TensorPtr GPT::forward_cached(int token_id, KVCache& cache) {
     // ── Weight-tied output projection: logits[v] = Σ_d x[d] * tok_emb.weight[v, d] ─
     auto logits = make_shared<Tensor>(Shape{V_sz});
     const float* tw2 = tok_emb.weight->data();
+    #pragma omp parallel for schedule(static)
     for (int v = 0; v < V_sz; v++) {
         float dot = 0.0f;
         for (int d = 0; d < E; d++) dot += x[d] * tw2[v*E + d];

@@ -20,10 +20,11 @@ ap.add_argument("--embed", type=int, default=256)
 ap.add_argument("--heads", type=int, default=4)
 ap.add_argument("--layers", type=int, default=4)
 ap.add_argument("--seq", type=int, default=256)
+ap.add_argument("--rope", action="store_true", help="the model uses RoPE (pretrain_gpt.py models do)")
 args = ap.parse_args()
 
 enc = tiktoken.get_encoding("gpt2")
-model = p.GPT(enc.n_vocab, args.seq, args.embed, args.heads, args.layers)
+model = p.GPT(enc.n_vocab, args.seq, args.embed, args.heads, args.layers, 0, args.rope)
 saved = p.load_model(args.model)
 params = model.parameters()
 assert len(saved) == len(params), "the file has %d tensors, the model %d" % (len(saved), len(params))
@@ -51,7 +52,7 @@ def generate(prompt, n, temperature, emit):
 
 
 root = tk.Tk()
-root.title("Prometheus GPT (16M, WikiText-2)")
+root.title("Prometheus GPT (%.0fM parameters)" % (sum(t.numel() for t in params) / 1e6))
 root.geometry("820x600")
 log = scrolledtext.ScrolledText(root, wrap=tk.WORD, font=("Segoe UI", 11), state=tk.DISABLED)
 log.pack(fill=tk.BOTH, expand=True, padx=8, pady=(8, 4))
@@ -97,7 +98,7 @@ def send(_=None):
 
 button.config(command=send)
 entry.bind("<Return>", send)
-write("A 16M-parameter GPT trained on WikiText-2. It continues text rather than answering: "
+write("A GPT trained from scratch with Prometheus. It continues text rather than answering: "
       "type the start of a sentence (\"The history of the city\", \"In 1998 the band\") and press Enter.", "note")
 entry.focus()
 root.mainloop()

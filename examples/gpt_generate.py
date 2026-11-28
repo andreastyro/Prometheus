@@ -23,11 +23,12 @@ ap.add_argument("--embed", type=int, default=256)
 ap.add_argument("--heads", type=int, default=4)
 ap.add_argument("--layers", type=int, default=4)
 ap.add_argument("--seq", type=int, default=256)
+ap.add_argument("--rope", action="store_true", help="the model uses RoPE (pretrain_gpt.py models do)")
 ap.add_argument("--seed", type=int, default=0)
 args = ap.parse_args()
 
 enc = tiktoken.get_encoding("gpt2")
-model = p.GPT(enc.n_vocab, args.seq, args.embed, args.heads, args.layers)
+model = p.GPT(enc.n_vocab, args.seq, args.embed, args.heads, args.layers, 0, args.rope)
 saved = p.load_model(args.model)
 params = model.parameters()
 assert len(saved) == len(params), "the file has %d tensors, the model %d: check --embed / --heads / --layers" \
