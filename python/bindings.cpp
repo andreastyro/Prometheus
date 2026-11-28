@@ -165,7 +165,9 @@ PYBIND11_MODULE(_C, m) {
         .def("to",            py::overload_cast<Device>(&Tensor::to))
         .def("cuda",          [](Tensor& t) { return t.to(Device::CUDA); }, "A copy on the GPU.")
         .def("cpu",           [](Tensor& t) { return t.to(Device::CPU); }, "A copy on the CPU.")
-        .def("backward",      &Tensor::backward)
+        .def("backward",      &Tensor::backward, py::arg("retain_graph") = false,
+             "Gradients into every leaf's .grad. Saved tensors are freed as the pass goes; "
+             "retain_graph=True keeps the graph for another backward through it.")
         .def("reset_grad",    &Tensor::reset_grad)
         .def("zero_grad",     &Tensor::zero_grad)
         .def("detach",        &Tensor::detach)
@@ -749,6 +751,10 @@ PYBIND11_MODULE(_C, m) {
              py::arg("ff_dim") = 0, py::arg("rope") = false)
         .def("forward",
              static_cast<TensorPtr (GPT::*)(TensorPtr)>(&GPT::forward))
+        .def("forward_loss",    &GPT::forward_loss, py::arg("token_ids"), py::arg("targets"),
+             "Mean next-token cross-entropy without materialising the logits (GPU: output layer and "
+             "loss fused, a chunk of rows at a time). Same as cross_entropy_sparse_seq(forward(ids), "
+             "targets); not differentiable twice.")
         .def("forward_cached",  &GPT::forward_cached,
              py::arg("token_id"), py::arg("cache"))
         .def("make_kv_cache",   &GPT::make_kv_cache)

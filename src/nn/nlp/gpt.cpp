@@ -1,6 +1,7 @@
 #include "../../ops_internal.hpp"
 #include "ml/nn/nlp/gpt.hpp"
 #include "ml/ops.hpp"
+#include "ml/loss.hpp"
 #include "ml/autograd.hpp"
 #include "ml/matmul_backend.hpp"
 #include "ml/cuda.hpp"
@@ -98,6 +99,40 @@ GPT::GPT(int vocab_size, int max_seq_len, int embed_dim,
     }
 }
 
+// The GPU forward up to the output layer: embeddings, blocks, final LayerNorm
+// (in the autocast dtype, as it feeds only the output gemm). With RoPE there
+// is no position table -- the rotation in attention is the position signal,
+// as in forward_cached.
+TensorPtr GPT::hidden_gpu(const TensorPtr& token_ids, int B, int S, bool batched) {
+    const int E = embed_dim_;
+    const Shape xshape = batched ? Shape{B, S, E} : Shape{S, E};
+    // ids read where they are -- never copied back to the host
+    auto ids_dev = token_ids->device() == Device::CUDA ? token_ids : token_ids->to(Device::CUDA);
+    auto h = cuda_ops::embedding_device(tok_emb.weight, ids_dev, 0, (long long)B * S, xshape);
+    if (!rope_) {
+        auto pw = pos_emb.weight->device() == Device::CUDA ? pos_emb.weight : pos_emb.weight->to(Device::CUDA);
+        h = add(h, cuda_ops::embedding_device(pw, nullptr, S, (long long)B * S, xshape));
+    }
+    for (auto& blk : blocks) h = blk.forward(h);
+    const DType ac = autocast_dtype();
+    const DType lo = (ac == DType::BFloat16 && cuda::has_bf16()) || ac == DType::Float16 ? ac : DType::Float32;
+    return ln_f.forward_as(h, lo);
+}
+
+TensorPtr GPT::forward_loss(TensorPtr token_ids, TensorPtr targets) {
+    if (tok_emb.weight->device() != Device::CUDA)
+        return cross_entropy_sparse_seq(forward(token_ids), targets);
+    if (token_ids->dim() != 1 && token_ids->dim() != 2)
+        throw runtime_error("GPT::forward_loss: token ids must be [batch, seq] or [seq]");
+    const bool batched = token_ids->dim() == 2;
+    const int B = batched ? (int)token_ids->size(0) : 1;
+    const int S = (int)token_ids->size(-1);
+    if (S > max_seq_len_)
+        throw runtime_error("GPT::forward_loss: sequence length " + to_string(S)
+                            + " exceeds max_seq_len " + to_string(max_seq_len_));
+    return cuda_ops::linear_cross_entropy(hidden_gpu(token_ids, B, S, batched), tok_emb.weight, targets, 0);
+}
+
 TensorPtr GPT::forward(TensorPtr token_ids) {
     if (token_ids->dim() != 1 && token_ids->dim() != 2)
         throw runtime_error("GPT::forward: token ids must be [batch, seq] or [seq]");
@@ -111,19 +146,10 @@ TensorPtr GPT::forward(TensorPtr token_ids) {
         throw runtime_error("GPT::forward: sequence length " + to_string(S)
                             + " exceeds max_seq_len " + to_string(max_seq_len_));
 
-    if (tok_emb.weight->device() == Device::CUDA) {
-        // on the GPU: ids read where they are -- never copied back to the host
-        const Shape xshape = batched ? Shape{B, S, E} : Shape{S, E};
-        auto ids_dev = token_ids->device() == Device::CUDA ? token_ids : token_ids->to(Device::CUDA);
-        auto pw = pos_emb.weight->device() == Device::CUDA ? pos_emb.weight : pos_emb.weight->to(Device::CUDA);
-        auto h = add(cuda_ops::embedding_device(tok_emb.weight, ids_dev, 0, (long long)B * S, xshape),
-                     cuda_ops::embedding_device(pw, nullptr, S, (long long)B * S, xshape));
-        for (auto& blk : blocks) h = blk.forward(h);
-        const DType ac = autocast_dtype();
-        const DType lo = (ac == DType::BFloat16 && cuda::has_bf16()) || ac == DType::Float16 ? ac : DType::Float32;
-        h = ln_f.forward_as(h, lo);                         // feeds only the output gemm
-        return matmul(h, transpose(tok_emb.weight));       // weight-tied output projection
-    }
+    if (tok_emb.weight->device() == Device::CUDA)
+        return matmul(hidden_gpu(token_ids, B, S, batched), transpose(tok_emb.weight));   // weight-tied output
+
+
 
     // exact for any dtype: int64 ids are not rounded through a float
     const vector<int64_t> ids = index_values(token_ids, "GPT::forward");
@@ -142,13 +168,13 @@ TensorPtr GPT::forward(TensorPtr token_ids) {
             throw runtime_error("GPT: token id " + to_string(tid) + " out of range");
         for (int d = 0; d < E; d++)
             x->data()[r*E + d] = tok_emb.weight->data()[tid*E + d]
-                              + pos_emb.weight->data()[t  *E + d];
+                              + (rope_ ? 0.0f : pos_emb.weight->data()[t  *E + d]);
     }
 
     {
         auto tw = tok_emb.weight;
-        auto pw = pos_emb.weight;
-        auto node = make_node(x, {tw, pw});
+        auto pw = rope_ ? TensorPtr() : pos_emb.weight;      // RoPE: no position table
+        auto node = rope_ ? make_node(x, {tw}) : make_node(x, {tw, pw});
         node->name = "GPT::forward";
         autograd::attach_reference(*node, [tok_ids, S, E, xshape = x->shape()](const std::vector<TensorPtr>& in) -> TensorPtr {
             // tok_emb[id] + pos_emb[position within its sequence]
@@ -159,6 +185,7 @@ TensorPtr GPT::forward(TensorPtr token_ids) {
                     (*ti)[r * E + d] = (int64_t)tok_ids[r] * E + d;
                     (*pi)[r * E + d] = (int64_t)(r % S) * E + d;
                 }
+            if (in.size() < 2) return gather_flat(in[0], ti, xshape);
             return add(gather_flat(in[0], ti, xshape), gather_flat(in[1], pi, xshape));
         });
         node->backward_fn = [tw, pw, tok_ids, S, E](const TensorPtr& x) {
@@ -168,7 +195,7 @@ TensorPtr GPT::forward(TensorPtr token_ids) {
                 for (int d = 0; d < E; d++) {
                     float g = x->grad()[r*E + d];
                     tw->grad()[tid*E + d] += g;
-                    pw->grad()[t  *E + d] += g;   // accumulates across the batch
+                    if (pw) pw->grad()[t  *E + d] += g;   // accumulates across the batch
                 }
             }
         };

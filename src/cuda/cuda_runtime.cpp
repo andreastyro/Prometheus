@@ -685,10 +685,14 @@ void* alloc(size_t nbytes) {
             return (void*)p;
             }
         }
-        // the smallest cached block of this class or larger, up to twice the
-        // size: a new size reuses memory instead of a cuMemAlloc (which waits
-        // for the GPU)
-        for (auto it = g_pool.lower_bound(b); it != g_pool.end() && it->first <= 2 * b; ++it) {
+        // the smallest cached block of this class or larger: a new size reuses
+        // memory instead of a cuMemAlloc (which waits for the GPU). Up to twice
+        // the size for small blocks; large ones only up to 1.25x -- a 0.8 GB
+        // request taking a cached 1.6 GB block left the next 1.6 GB request to
+        // allocate afresh, and over a long run the cache grew to 1.5x the
+        // tensors' peak (9.5 GB for a 5.5 GB step).
+        const size_t cap = b >= (size_t(32) << 20) ? b + b / 4 : 2 * b;
+        for (auto it = g_pool.lower_bound(b); it != g_pool.end() && it->first <= cap; ++it) {
             if (it->second.empty()) continue;
             const size_t got = it->first;
             CUdeviceptr p = it->second.back();
@@ -1145,7 +1149,8 @@ string float32_matmul_precision() { return g_tf32 ? "high" : "highest"; }
 bool has_bf16()         { return available() && state().cc >= 80; }
 
 void gemm_half(bool ta, bool tb, int m, int n, int k, DType dtype, const void* a, int lda, long long sa,
-               const void* b, int ldb, long long sb, void* c, int ldc, long long sc, int batch, bool half_c) {
+               const void* b, int ldb, long long sb, void* c, int ldc, long long sc, int batch, bool half_c,
+               float beta) {
     if (m == 0 || n == 0 || batch == 0) return;
     // cudaDataType: CUDA_R_32F 0, CUDA_R_16F 2, CUDA_R_16BF 14; CUBLAS_COMPUTE_32F 68
     const int type = dtype == DType::Float16 ? 2 : dtype == DType::BFloat16 ? 14 : -1;
@@ -1154,7 +1159,7 @@ void gemm_half(bool ta, bool tb, int m, int n, int k, DType dtype, const void* a
         throw runtime_error("gemm_half: bfloat16 matmuls need compute 8.0 or newer");
     auto h = blas_handle();
     g_n_library.fetch_add(1, std::memory_order_relaxed);
-    const float alpha = 1.0f, beta = 0.0f;
+    const float alpha = 1.0f;     // beta: 1 adds into c
     ProfScope p(profiling() ? string("gemm_half ") + (ta ? "T" : "N") + (tb ? "T" : "N") + " " + to_string(m) + "x" + to_string(n) + "x" + to_string(k) + " *" + to_string(batch) : string());
     check_blas(g_blas.gemm_ex(h, tb ? 1 : 0, ta ? 1 : 0, n, m, k, &alpha, b, type, ldb, sb, a, type, lda, sa,
                               &beta, c, half_c ? type : 0, ldc, sc, batch, 68, -1), "GemmEx");

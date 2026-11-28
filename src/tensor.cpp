@@ -797,7 +797,7 @@ static void dfs(TensorPtr node, vector<TensorPtr>& order, unordered_set<TensorPt
     }
 }
 
-void Tensor::backward() {
+void Tensor::backward(bool retain_graph) {
     // gradients go to the .grad buffers for the length of this pass (see
     // backward_into_grads); restored however it ends
     struct IntoGrads {
@@ -832,8 +832,13 @@ void Tensor::backward() {
     auto now = [] { return std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now().time_since_epoch()).count(); };
     for (TensorPtr& t : order) {
-        const auto& node = t->grad_fn();
+        const auto node = t->grad_fn();       // held: release() below empties it
         if (!node) continue;
+        if (node->freed)
+            throw runtime_error(string("backward(): '") + node->name + "' was already run by an earlier "
+                                "backward(), which freed its saved tensors. Pass retain_graph=True to the "
+                                "first backward() to run through the same graph again.");
+        [&] {
         const double t0 = profile ? now() : 0.0;
         struct Timer {
             bool on; double t0; const char* name; const TensorPtr& t;
@@ -853,11 +858,20 @@ void Tensor::backward() {
         };
         bool wide = special(t);
         for (auto& in : node->inputs) wide = wide || (in && special(in));
-        if (node->backward_fn && !wide) { node->backward_fn(t); continue; }
+        if (node->backward_fn && !wide) {
+            // the raw kernels write into their inputs' buffers: allocated in
+            // the forward, but an intermediate's is released once its own node
+            // has run, so a second pass (retain_graph) needs it back
+            for (auto& in : node->inputs)
+                if (in && in->requires_grad()) in->ensure_grad();
+            if (!t->has_grad()) return;
+            node->backward_fn(t);
+            return;
+        }
         if (!node->backward_graph)
             throw runtime_error(string("backward(): '") + node->name +
                                 "' has no float64 backward; compute it in float32");
-        if (!t->has_grad()) continue;
+        if (!t->has_grad()) return;
         TensorPtr parts_g = t->grad_tensor();
         vector<TensorPtr> parts;
         {
@@ -892,6 +906,17 @@ void Tensor::backward() {
             } else {
                 in->accumulate_grad(parts[i]);
             }
+        }
+        }();
+        // an intermediate's gradient has been passed on: not kept (the GPU
+        // path above already let its buffer go)
+        t->release_grad_buffer();
+        // done with this node: its saved activations and its hold on its
+        // inputs go now, not when the caller drops the loss -- the backward's
+        // peak no longer carries every activation of the forward
+        if (!retain_graph) {
+            node->release();
+            t.reset();
         }
     }
     if (profile) {

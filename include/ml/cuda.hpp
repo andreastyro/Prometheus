@@ -129,7 +129,7 @@ void sgemm_pointers(bool trans_a, bool trans_b, int m, int n, int k, float alpha
 void gemm_half(bool trans_a, bool trans_b, int m, int n, int k, DType dtype,
                const void* a, int lda, long long stride_a,
                const void* b, int ldb, long long stride_b,
-               void* c, int ldc, long long stride_c, int batch, bool half_c = false);
+               void* c, int ldc, long long stride_c, int batch, bool half_c = false, float beta = 0.0f);
 
 /// sgemm_pointers with half operands (both of `dtype`), as gemm_half.
 void gemm_half_pointers(bool trans_a, bool trans_b, int m, int n, int k, DType dtype,

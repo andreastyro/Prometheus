@@ -152,12 +152,16 @@ opts = [p.AdamW(decay, args.lr, 0.9, 0.95, 1e-8, args.weight_decay),
         p.AdamW(no_decay, args.lr, 0.9, 0.95, 1e-8, 0.0)]
 
 CK = os.path.join(args.out, "checkpoint")
-state = {"step": 0, "shard": 1, "pos": 0, "tokens": 0, "hours": 0.0, "lr_at_decay": None,
+state = {"step": 0, "shard": 1, "pos": 0, "tokens": 0, "hours": 0.0, "decay_start": None, "decay_steps": 0,
          "config": {k: getattr(args, k) for k in ("embed", "heads", "layers", "seq", "micro", "accum")}}
 if os.path.exists(os.path.join(CK, "state.json")):
     saved = json.load(open(os.path.join(CK, "state.json")))
-    assert saved["config"]["embed"] == args.embed and saved["config"]["layers"] == args.layers, \
-        "the checkpoint is a different model: %s" % saved["config"]
+    # every setting that defines the model -- heads and context change no parameter
+    # shape (RoPE has no position table), so a mismatch would load silently
+    for k in ("embed", "heads", "layers", "seq"):
+        if saved["config"][k] != getattr(args, k):
+            raise SystemExit("the checkpoint is a different model: %s=%s there, %s here (%s)"
+                             % (k, saved["config"][k], getattr(args, k), saved["config"]))
     weights = p.load_model(os.path.join(CK, "model.safetensors"))
     for dst, src in zip(params, weights):
         dst.copy_from(src)
@@ -200,10 +204,12 @@ amp = p.bfloat16 if dev == "cuda" else None
 
 
 def loss_of(x, y):
+    # forward_loss: the output layer and the loss fused, the [tokens, vocab]
+    # logits never stored (31 vs 35 GB at micro-batch 8)
     if amp is not None:
         with p.autocast(amp):
-            return p.cross_entropy_sparse_seq(model.forward(tensor(x)), tensor(y))
-    return p.cross_entropy_sparse_seq(model.forward(tensor(x)), tensor(y))
+            return model.forward_loss(tensor(x), tensor(y))
+    return model.forward_loss(tensor(x), tensor(y))
 
 
 val = load_shard(shard_name(0, "val"))
@@ -230,7 +236,15 @@ def log(rec):
 
 # ── train ──────────────────────────────────────────────────────────────────
 stream = Stream(state["shard"], state["pos"])
-decay_start = state["step"] if args.decay else None
+# the decay phase is part of the checkpoint: a session that resumes it
+# continues the same line down instead of starting it again
+if args.decay and state.get("decay_start") is None:
+    state["decay_start"], state["decay_steps"] = state["step"], args.decay
+if state.get("decay_start") is not None:
+    args.decay = state["decay_steps"]
+    print("decaying the learning rate: steps %d to %d" % (state["decay_start"], state["decay_start"] + args.decay),
+          flush=True)
+decay_start = state.get("decay_start")
 tokens_per_step = args.micro * args.seq * args.accum
 print("model %.3fB parameters (embed %d, %d heads, %d layers, context %d, RoPE); %s; %d tokens a step; "
       "budget %.2f h" % (n_params / 1e9, args.embed, args.heads, args.layers, args.seq, dev, tokens_per_step,
@@ -242,7 +256,7 @@ if state["step"] == 0:
 deadline = t_session + args.hours * 3600 - 300          # five minutes kept for the last save
 last_save = time.time()
 t_mark, tok_mark, t_hours = time.time(), 0, time.time()
-end_step = state["step"] + args.decay if args.decay else None
+end_step = decay_start + args.decay if decay_start is not None else None
 scale = 1.0 / args.accum
 while True:
     step = state["step"]

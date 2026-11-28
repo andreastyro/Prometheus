@@ -1632,6 +1632,9 @@ std::vector<TensorPtr> grad(TensorPtr output, std::vector<TensorPtr> inputs,
             auto found = g.find(t.get());
             if (found == g.end()) continue;
             const auto& node = t->grad_fn();
+            if (node->freed)
+                throw runtime_error(string("grad(): '") + node->name + "' was freed by an earlier backward(); "
+                                    "pass retain_graph=True to that backward() to differentiate the graph again");
             if (!node->backward_graph)
                 throw runtime_error(string("grad(): '") + node->name +
                                     "' has no differentiable backward yet, so it cannot be on "

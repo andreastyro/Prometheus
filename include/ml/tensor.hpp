@@ -236,9 +236,16 @@ public:
     void ensure_grad();
     /// Allocate if needed and zero.
     void zero_grad();
-    /// Drop a GPU tensor's gradient buffer (backward(), for intermediates
-    /// whose node has run: see Tensor::backward).
-    void release_grad_buffer() { grad_dev_.reset(); }
+    /// Drop the gradient buffer (backward(), for intermediates whose node
+    /// has run: see Tensor::backward). Their gradients are not kept, as in
+    /// PyTorch: a kept one was added to by the next backward (retain_graph).
+    void release_grad_buffer() {
+        grad_dev_.reset();
+        grad_.reset();
+        grad64_.clear();
+        grad64_.shrink_to_fit();
+        grad_zero_ = false;
+    }
     void reset_grad() { zero_grad(); }
 
     const std::shared_ptr<GradNode>& grad_fn() const { return grad_fn_; }
@@ -276,7 +283,11 @@ public:
     TensorPtr reshape(ShapeArg shape);
     TensorPtr contiguous();
 
-    void      backward();
+    /// Gradients of this tensor into every leaf's .grad. Each node's saved
+    /// tensors are freed once its backward has run (activations go as the
+    /// pass reaches them, as in PyTorch); retain_graph keeps the graph for
+    /// another backward through it.
+    void      backward(bool retain_graph = false);
     /// Same values, contiguous, out of the graph.
     TensorPtr detach() const;
     /// float32 with each value rounded through fp16, to simulate half

@@ -24,11 +24,12 @@ ap.add_argument("--layers", type=int, default=4)
 ap.add_argument("--seq", type=int, default=256)
 ap.add_argument("--batch", type=int, default=32)
 ap.add_argument("--amp", choices=["none", "bf16"], default="bf16")
+ap.add_argument("--fused", action="store_true", help="Prometheus: GPT.forward_loss (no logits) instead of the logits + loss")
 ap.add_argument("--all", action="store_true", help="bf16 and float32, full and small vocabulary, each in its own process")
 args = ap.parse_args()
 if args.all:
     import subprocess
-    for extra in (["--amp", "bf16"], ["--amp", "none"], ["--amp", "bf16", "--vocab", "4096"]):
+    for extra in (["--amp", "bf16"], ["--amp", "bf16", "--fused"], ["--amp", "none"], ["--amp", "none", "--fused"]):
         print("=" * 70, flush=True)
         subprocess.run([sys.executable, __file__] + extra, check=True)
     sys.exit(0)
@@ -38,8 +39,9 @@ V, S, B = args.vocab, args.seq, args.batch
 rng = np.random.default_rng(0)
 x_np = rng.integers(0, V, (B, S))
 y_np = rng.integers(0, V, (B, S))
-print("GPT vocab %d, embed %d, %d layers, batch %d x %d, %s; logits %.0f MB in float32"
-      % (V, args.embed, args.layers, B, S, args.amp, B * S * V * 4 / MB))
+print("GPT vocab %d, embed %d, %d layers, batch %d x %d, %s%s; logits %.0f MB in float32"
+      % (V, args.embed, args.layers, B, S, args.amp, ", Prometheus fused (forward_loss)" if args.fused else "",
+         B * S * V * 4 / MB))
 
 
 def prometheus():
@@ -58,9 +60,9 @@ def prometheus():
         base = st()["in_use"]
         if amp is not None:
             with p.autocast(amp):
-                loss = p.cross_entropy_sparse_seq(m.forward(x), y)
+                loss = m.forward_loss(x, y) if args.fused else p.cross_entropy_sparse_seq(m.forward(x), y)
         else:
-            loss = p.cross_entropy_sparse_seq(m.forward(x), y)
+            loss = m.forward_loss(x, y) if args.fused else p.cross_entropy_sparse_seq(m.forward(x), y)
         p.cuda_synchronize()
         s = st()
         fwd_held, fwd_peak = s["in_use"], s["peak_requested"]

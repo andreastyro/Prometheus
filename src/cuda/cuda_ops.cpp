@@ -1294,6 +1294,122 @@ TensorPtr cross_entropy_targets(const TensorPtr& logits0, const TensorPtr& targe
     return cross_entropy_on(x, contiguous_on_device(t));
 }
 
+// ── fused output layer + cross-entropy ───────────────────────────────────────
+//
+// loss = mean_r CE(h[r] @ W^T, target[r]) without the [rows, vocab] logits.
+// A language model's logits are its largest tensors by far (8192 tokens x
+// 50257 words: 1.6 GB in float32, and as much again for their gradient, plus
+// bf16 copies of both); here only one chunk of rows exists at a time. The
+// loss is the last op, so its gradients are known in the forward: each
+// chunk's logits become (softmax - onehot) / rows in place, then dL/dh for
+// those rows and their share of dL/dW, and the logits go. The backward only
+// scales the two by the upstream gradient. Not differentiable twice.
+TensorPtr linear_cross_entropy(const TensorPtr& h0, const TensorPtr& W0, const TensorPtr& targets0, int64_t chunk) {
+    const int64_t E = h0->shape().back();
+    if (W0->dim() != 2 || W0->size(1) != E)
+        throw runtime_error("linear_cross_entropy: W must be [vocab, " + to_string(E) + "]");
+    const int64_t V = W0->size(0);
+    const int64_t N = E ? h0->numel() / E : 0;
+    if (targets0->numel() != N)
+        throw runtime_error("linear_cross_entropy: " + to_string(targets0->numel()) + " targets for " +
+                            to_string(N) + " positions");
+    if (targets0->dtype() != DType::Int64 && targets0->dtype() != DType::Int32)
+        throw runtime_error("linear_cross_entropy: targets must be int64 or int32");
+    TensorPtr t = targets0->device() == Device::CUDA ? targets0 : targets0->to(Device::CUDA);
+    if (t->dtype() != DType::Int64) t = cast(t, DType::Int64);
+    t = contiguous_on_device(t);
+
+    const DType hd = h0->dtype();
+    const bool half = hd == DType::BFloat16 || hd == DType::Float16;
+    if (!half && hd != F32) throw runtime_error("linear_cross_entropy: h must be float32, float16 or bfloat16");
+    const bool need = grad_enabled() && (h0->requires_grad() || W0->requires_grad());
+    TensorPtr h, Wc;
+    {
+        NoGrad off;
+        h = contiguous_on_device(h0);
+        Wc = contiguous_on_device(W0);
+        if (Wc->dtype() != hd) Wc = cast(Wc, hd);     // the weights once, in h's precision
+    }
+    const size_t es = dtype_size(hd);
+    // ~256 MB of float32 logits a chunk
+    if (chunk <= 0) chunk = std::max<int64_t>(64, ((int64_t)256 << 20) / std::max<int64_t>(1, V * 4));
+    chunk = std::min(chunk, std::max<int64_t>(N, 1));
+
+    auto per_row = empty_cuda({N});
+    TensorPtr dh, dW, one;
+    if (need) {
+        dh = empty_cuda({N, E});
+        dW = empty_cuda({V, E});
+        fill(dW->storage()->data(), V * E, 0.0f);
+        one = empty_cuda({1});
+        fill(one->storage()->data(), 1, 1.0f);
+    }
+    const auto* tp = static_cast<const long long*>(t->storage()->data());
+    const auto* hb = static_cast<const unsigned char*>(base(h));
+    const void* wp = base(Wc);
+    for (int64_t r0 = 0; r0 < N; r0 += chunk) {
+        const int64_t n = std::min(chunk, N - r0);
+        const void* hc = hb + (size_t)r0 * E * es;
+        auto logits = empty_cuda({n, V});
+        float* lp = static_cast<float*>(logits->storage()->data());
+        if (half)
+            cuda::gemm_half(false, true, (int)n, (int)V, (int)E, hd, hc, (int)E, 0, wp, (int)E, 0, lp, (int)V, 0, 1);
+        else
+            cuda::sgemm(false, true, (int)n, (int)V, (int)E, 1.0f, static_cast<const float*>(hc), (int)E,
+                        static_cast<const float*>(wp), (int)E, 0.0f, lp, (int)V);
+        {
+            const void* px = lp;
+            const void* pt = tp + r0;
+            void* pl = static_cast<float*>(per_row->storage()->data()) + r0;
+            long long cols = V;
+            void* args[] = {&px, &pt, &pl, &cols};
+            cuda::launch(K("l_cross_entropy", LOSS_SRC()), (unsigned)n, 1, 1, 256, 1, 1, 0, args);
+        }
+        if (!need) continue;
+        {   // the logits become their gradient, (softmax - onehot) / N, in place
+            const void* px = lp;
+            const void* pt = tp + r0;
+            const void* pg = one->storage()->data();
+            void* pd = lp;
+            long long cols = V, rows = N;
+            void* args[] = {&px, &pt, &pg, &pd, &cols, &rows};
+            cuda::launch(K("b_cross_entropy", SOFTMAX_BACK_SRC()), (unsigned)n, 1, 1, 256, 1, 1, 0, args);
+        }
+        float* dhp = static_cast<float*>(dh->storage()->data()) + r0 * E;
+        float* dwp = static_cast<float*>(dW->storage()->data());
+        if (half) {
+            auto dl = cast(logits, hd);
+            logits.reset();
+            const void* dlp = dl->storage()->data();
+            // dh rows = dl @ W;  dW += dl^T @ h rows
+            cuda::gemm_half(false, false, (int)n, (int)E, (int)V, hd, dlp, (int)V, 0, wp, (int)E, 0, dhp, (int)E, 0, 1);
+            cuda::gemm_half(true, false, (int)V, (int)E, (int)n, hd, dlp, (int)V, 0, hc, (int)E, 0, dwp, (int)E, 0, 1,
+                            false, 1.0f);
+        } else {
+            cuda::sgemm(false, false, (int)n, (int)E, (int)V, 1.0f, lp, (int)V, static_cast<const float*>(wp),
+                        (int)E, 0.0f, dhp, (int)E);
+            cuda::sgemm(true, false, (int)V, (int)E, (int)n, 1.0f, lp, (int)V, static_cast<const float*>(hc),
+                        (int)E, 1.0f, dwp, (int)E);
+        }
+    }
+    TensorPtr out;
+    {
+        NoGrad off;
+        out = ::mean(per_row, -1);
+    }
+    if (need) {
+        attach(out, {h0, W0}, "linear_cross_entropy",
+               [dh, dW, shape = h0->shape()](const TensorPtr&, const TensorPtr& G) -> vector<TensorPtr> {
+                   if (grad_enabled())
+                       throw runtime_error("linear_cross_entropy has no second derivative: for gradients of "
+                                           "gradients use cross_entropy_sparse_seq on the logits");
+                   auto g = reshape(G, {1});
+                   return {multiply(reshape(dh, shape), g), multiply(dW, g)};
+               });
+    }
+    return out;
+}
+
 // ── matmul on cuBLAS ─────────────────────────────────────────────────────────
 
 // A matrix operand as cuBLAS reads it: contiguous, or the transpose view of

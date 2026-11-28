@@ -72,6 +72,14 @@ public:
     /// 32x the rows of work per call.
     TensorPtr forward(TensorPtr token_ids) override;
 
+    /// The mean next-token cross-entropy against `targets` ([batch * seq]
+    /// ids), without the [batch, seq, vocab] logits: on the GPU the output
+    /// layer and the loss run fused a chunk of rows at a time (the logits are
+    /// most of a language model's training memory). Same value and gradients
+    /// as cross_entropy_sparse_seq(forward(ids), targets); not differentiable
+    /// twice. On the CPU it is exactly that.
+    TensorPtr forward_loss(TensorPtr token_ids, TensorPtr targets);
+
     // Incremental inference forward — processes one token, updates cache.
     // Returns [vocab_size] logits for the new position.
     // Call GPT::make_kv_cache() to initialise a fresh cache before generation.
@@ -82,4 +90,6 @@ public:
 
     // All parameters — tok_emb.weight appears once (shared with lm_head).
     std::vector<TensorPtr> parameters() override;
+private:
+    TensorPtr hidden_gpu(const TensorPtr& token_ids, int B, int S, bool batched);
 };

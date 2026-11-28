@@ -38,6 +38,8 @@ loss.backward()
 p.clip_grad_norm(model.parameters(), 1.0)
 opt.step()
 
+loss = model.forward_loss(ids, target_ids)     # same loss, the logits never stored
+
 cache  = model.make_kv_cache()                 # generation, O(n) per token
 logits = model.forward_cached(token_id, cache)
 ```
@@ -58,7 +60,8 @@ logits = model.forward_cached(token_id, cache)
 | **Training** | `SGD`, `Adam`, `AdamW`, `RMSprop`; LR schedules; `clip_grad_norm`; `autocast` and `GradScaler` |
 | **I/O** | safetensors save / load (PyTorch-compatible, Hugging Face weights), checkpoints, ONNX export, metrics |
 
-Initialisation matches PyTorch's defaults.
+Initialisation matches PyTorch's defaults. As in PyTorch, `backward()` frees each node's saved
+tensors as it goes; `backward(retain_graph=True)` keeps the graph for another pass.
 
 ---
 
@@ -123,9 +126,19 @@ identical weights, batches and AdamW settings: WikiText-2, 3,000 steps of 32×25
 | Prometheus | **4.101** | **287k** | **88 s** | 9.5 GB |
 | PyTorch eager | 4.101 | 267k | 95 s | 5.3 GB |
 
-The two loss curves agree to 0.002 at every evaluation. The memory column is each allocator's peak over
-the run; counted as requested bytes, one step peaks at 5.5 GB against PyTorch's 5.3
-([tests/profile_memory.py](tests/profile_memory.py)), and our allocator fragments over long runs.
+The two loss curves agree to 0.002 at every evaluation. The memory column is each allocator's peak
+over that run, before the memory work below.
+
+Memory of one step of that model, bytes requested, A100 ([tests/profile_memory.py](tests/profile_memory.py)):
+
+| | Prometheus | `forward_loss` | PyTorch |
+|---|---|---|---|
+| bf16 | 5,460 MB | **781 MB** | 5,260 MB |
+| float32 | 4,183 MB | **1,099 MB** | 5,426 MB |
+
+`GPT.forward_loss` runs the output layer and the loss fused a chunk of rows at a time, so the
+[tokens, vocab] logits never exist; the graph is freed as the backward goes; the allocator reuses
+large cached blocks only up to 1.25x their size.
 
 A 1.01B-parameter GPT (2048 wide, 18 layers, RoPE, context 1024) pretrains on FineWeb on one A100 80 GB at
 19k tokens/s (37% MFU, 35 GB), in resumable sessions on Modal

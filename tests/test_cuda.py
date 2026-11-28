@@ -301,6 +301,76 @@ def test_fuse():
     check("fuse: one kernel forward", p.cuda_launch_counts()["kernels"] <= 1)
 
 
+def test_fused_output_loss():
+    print("\n=== GPT.forward_loss: output layer + loss fused, against the logits ===\n")
+    V, S, E = 1000, 32, 64
+    rng = np.random.default_rng(5)
+    ids_np = rng.integers(0, V, (4, S))
+    tg_np = rng.integers(0, V, 4 * S)
+    for amp, tol in ((None, 1e-5), (p.bfloat16, 2e-2)):
+        name = "bf16" if amp else "float32"
+        grads = []
+        losses = []
+        for fused in (False, True):
+            p.Tensor.manual_seed(11)
+            m = p.GPT(V, S, E, 4, 2, 0, True)
+            m.cuda()
+            ids = T(ids_np, p.int64).cuda()
+            tg = T(tg_np, p.int64).cuda()
+            try:
+                if amp is not None:
+                    with p.autocast(amp):
+                        loss = m.forward_loss(ids, tg) if fused else p.cross_entropy_sparse_seq(m.forward(ids), tg)
+                else:
+                    loss = m.forward_loss(ids, tg) if fused else p.cross_entropy_sparse_seq(m.forward(ids), tg)
+            except Exception as e:  # noqa: BLE001  (bf16 needs compute 8.0)
+                print("  (%s skipped: %s)" % (name, str(e)[:60]))
+                break
+            loss.backward()
+            losses.append(loss.item())
+            grads.append([np.array(t.grad, dtype=np.float64) for t in m.parameters()])
+        if len(losses) < 2:
+            continue
+        check("forward_loss value = unfused (%s)" % name, abs(losses[0] - losses[1]) < tol * abs(losses[0]),
+              "%.6f vs %.6f" % tuple(losses))
+        worst = max(float(np.abs(a - b).max() / max(np.abs(a).max(), 1e-12)) for a, b in zip(*grads))
+        check("forward_loss gradients = unfused (%s)" % name, worst < (1e-4 if amp is None else 5e-2), "%.1e" % worst)
+
+    # the logits never exist: the step's peak is lower
+    peaks = []
+    for fused in (False, True):
+        p.Tensor.manual_seed(1)
+        m = p.GPT(8192, 64, 64, 4, 1, 0, True)
+        m.cuda()
+        ids = T(rng.integers(0, 8192, (16, 64)), p.int64).cuda()
+        tg = T(rng.integers(0, 8192, 16 * 64), p.int64).cuda()
+        p.cuda_synchronize()
+        p.cuda_reset_peak_memory()
+        loss = m.forward_loss(ids, tg) if fused else p.cross_entropy_sparse_seq(m.forward(ids), tg)
+        loss.backward()
+        p.cuda_synchronize()
+        peaks.append(p.cuda_memory_stats()["peak_requested"])
+        del loss
+    check("forward_loss lowers the step's peak memory", peaks[1] < 0.6 * peaks[0],
+          "%.0f -> %.0f MB" % (peaks[0] / 2 ** 20, peaks[1] / 2 ** 20))
+
+    # backward frees the graph on the GPU too: little is held after it
+    p.Tensor.manual_seed(1)
+    m = p.GPT(8192, 64, 64, 4, 2, 0, True)
+    m.cuda()
+    ids = T(rng.integers(0, 8192, (16, 64)), p.int64).cuda()
+    tg = T(rng.integers(0, 8192, 16 * 64), p.int64).cuda()
+    p.cuda_synchronize()
+    before = p.cuda_memory_stats()["in_use"]
+    loss = p.cross_entropy_sparse_seq(m.forward(ids), tg)
+    held_fwd = p.cuda_memory_stats()["in_use"] - before
+    loss.backward()
+    p.cuda_synchronize()
+    held_bwd = p.cuda_memory_stats()["in_use"] - before
+    check("after backward the activations are gone (loss still held)", held_bwd < 0.5 * held_fwd,
+          "%.0f MB after the forward, %.0f MB after the backward" % (held_fwd / 2 ** 20, held_bwd / 2 ** 20))
+
+
 def main():
     print("GPU (Python)")
     print("  " + p.cuda_status())
@@ -314,6 +384,7 @@ def main():
     test_prefetch()
     test_compiler_graphs()
     test_fuse()
+    test_fused_output_loss()
     print("\n%d checks, %d failed" % (CHECKS[0], len(FAILURES)))
     print("PASS" if not FAILURES else "FAIL")
     sys.exit(1 if FAILURES else 0)

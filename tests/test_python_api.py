@@ -10,6 +10,7 @@ Run directly:  python tests/test_python_api.py
 import os
 import sys
 
+import numpy as np
 import prometheus as p
 
 import os as _os, sys as _sys
@@ -219,6 +220,40 @@ def test_gather_scatter():
     check("scatter_add_flat adds repeated indices", list(s.data) == [3, 0, 3, 0])
 
 
+def test_graph_freed_by_backward():
+    print("\n=== backward frees the graph; retain_graph keeps it ===\n")
+    w = tensor([3], [0.5, -1.0, 2.0])
+    w.requires_grad = True
+    loss = p.sum(w * w * w)
+    loss.backward(retain_graph=True)
+    first = list(w.grad)
+    loss.backward()                        # allowed: the first kept the graph
+    check("retain_graph: a second backward accumulates", all(abs(b - 2 * a) < 1e-6 for a, b in zip(first, w.grad)))
+    try:
+        loss.backward()                    # the second freed it
+        ok, msg = False, ""
+    except Exception as e:  # noqa: BLE001
+        ok, msg = "retain_graph" in str(e), str(e)
+    check("a third backward through the freed graph explains why", ok, msg[:80])
+
+    # GPT.forward_loss on the CPU is the unfused loss
+    p.Tensor.manual_seed(3)
+    m = p.GPT(40, 8, 16, 2, 2, 0, True)
+    ids = p.Tensor([2, 8], [float((i * 7) % 40) for i in range(16)], p.int64)
+    tg = p.Tensor([16], [float((i * 5 + 1) % 40) for i in range(16)], p.int64)
+    a = p.cross_entropy_sparse_seq(m.forward(ids), tg)
+    b = m.forward_loss(ids, tg)
+    check("GPT.forward_loss = cross_entropy(forward) (CPU)", abs(a.item() - b.item()) < 1e-6)
+    # RoPE: the training forward and the cached generation agree (no position table in either)
+    cache = m.make_kv_cache()
+    full = np.array(m.forward(p.Tensor([4], [3.0, 9.0, 1.0, 22.0], p.int64)).numpy()).reshape(4, 40)
+    last = None
+    for t in (3, 9, 1, 22):
+        last = np.array(m.forward_cached(t, cache).data)
+    check("RoPE GPT: forward and forward_cached agree", float(np.abs(full[-1] - last).max()) < 1e-4,
+          "%.2e" % float(np.abs(full[-1] - last).max()))
+
+
 def main():
     print("Python API checks")
     test_bindings_present()
@@ -228,6 +263,7 @@ def main():
     test_lazy_grad_and_no_grad()
     test_save_load()
     test_gather_scatter()
+    test_graph_freed_by_backward()
 
     print("\n%d checks, %d failed" % (CHECKS[0], len(FAILURES)))
     if FAILURES:

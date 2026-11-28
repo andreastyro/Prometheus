@@ -38,6 +38,19 @@ struct GradNode {
     /// The op's name, for error messages.
     const char* name = "op";
 
+    /// Set once backward() has run this node without retain_graph: its
+    /// closures and inputs were released, so it cannot be run again.
+    bool freed = false;
+
+    /// Let go of everything the backward needed (saved activations, inputs).
+    void release() {
+        backward_fn = nullptr;
+        backward_graph = nullptr;
+        inputs.clear();
+        inputs.shrink_to_fit();
+        freed = true;
+    }
+
     /// The same backward written with differentiable ops: given the output
     /// and dL/d(output) as tensors, return dL/d(input) for each input, in
     /// the order of `inputs` (nullptr where an input needs none).

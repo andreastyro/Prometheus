@@ -125,6 +125,8 @@ TensorPtr cross_entropy(const TensorPtr& logits, const std::vector<int>& targets
 /// The same with the targets as an int64 / int32 tensor (on either device) --
 /// on the GPU they are never read back; an out-of-range target's loss is NaN
 TensorPtr cross_entropy_targets(const TensorPtr& logits, const TensorPtr& targets);
+// mean cross-entropy of h @ W^T against targets, the logits made a chunk of rows at a time
+TensorPtr linear_cross_entropy(const TensorPtr& h, const TensorPtr& W, const TensorPtr& targets, int64_t chunk);
 /// mean((pred - target)^2) for same-shape tensors, one kernel each way;
 /// `reference` is the op form, for recorded gradients
 TensorPtr mse(const TensorPtr& pred, const TensorPtr& target,
