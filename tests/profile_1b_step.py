@@ -72,6 +72,26 @@ def prometheus_step():
     loss.item()
     print("launches a step: %s; host time to issue it %.1f ms" % (p.cuda_launch_counts(), 1e3 * issue))
 
+    # the host time by phase, never waiting on purpose: a phase far slower than
+    # its launches is blocked on the GPU (an implicit synchronisation)
+    p.cuda_synchronize()
+    marks = [("start", time.perf_counter())]
+    with p.autocast(p.bfloat16):
+        loss = m.forward_loss(x, y)
+    marks.append(("forward", time.perf_counter()))
+    loss.backward()
+    marks.append(("backward", time.perf_counter()))
+    p.clip_grad_norm(params, 1.0, return_norm=False)
+    marks.append(("clip", time.perf_counter()))
+    opt.step()
+    marks.append(("optimizer", time.perf_counter()))
+    opt.zero_grad()
+    marks.append(("zero_grad", time.perf_counter()))
+    loss.item()
+    marks.append(("wait for GPU", time.perf_counter()))
+    print("host time by phase: " + ", ".join("%s %.1f ms" % (marks[i][0], 1e3 * (marks[i][1] - marks[i - 1][1]))
+                                              for i in range(1, len(marks))))
+
     # GPU time per kernel
     p.cuda_profile(True)
     p.cuda_profile_reset()

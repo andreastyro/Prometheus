@@ -1226,6 +1226,43 @@ extern "C" __global__ void l_cross_entropy(const float* x, const long long* targ
         loss[blockIdx.x] = (tg < 0 || tg >= cols) ? __int_as_float(0x7fc00000) : logf(s[0]) + m - row[tg];
     }
 }
+// The fused output layer's chunk: logits x [rows, ld] in float32, the first
+// cols columns real (ld pads the row to an aligned length). loss[r] as
+// l_cross_entropy; with io >= 0 also the logits' gradient in one pass,
+// d[r, j] = (softmax - onehot) * scale for j < cols and 0 in the padding,
+// stored as io (0 float32 -- d may be x itself -- 2 float16, 3 bfloat16).
+extern "C" __global__ void l_cross_entropy_ld(const float* x, const long long* target, float* loss, void* d,
+                                              long long cols, long long ld, int io, float scale) {
+    __shared__ float s[256];
+    const float* row = x + (long long)blockIdx.x * ld;
+    float m = -3.402823466e38f;
+    for (long long j = threadIdx.x; j < cols; j += blockDim.x) m = fmaxf(m, row[j]);
+    s[threadIdx.x] = m;
+    __syncthreads();
+    for (int w = blockDim.x / 2; w > 0; w >>= 1) {
+        if (threadIdx.x < w) s[threadIdx.x] = fmaxf(s[threadIdx.x], s[threadIdx.x + w]);
+        __syncthreads();
+    }
+    m = s[0];
+    __syncthreads();
+    float t = 0.0f;
+    for (long long j = threadIdx.x; j < cols; j += blockDim.x) t += expf(row[j] - m);
+    s[threadIdx.x] = t;
+    __syncthreads();
+    for (int w = blockDim.x / 2; w > 0; w >>= 1) {
+        if (threadIdx.x < w) s[threadIdx.x] += s[threadIdx.x + w];
+        __syncthreads();
+    }
+    const float sum = s[0];
+    const long long tg = target[blockIdx.x];
+    if (threadIdx.x == 0)
+        loss[blockIdx.x] = (tg < 0 || tg >= cols) ? __int_as_float(0x7fc00000) : logf(sum) + m - row[tg];
+    if (io < 0) return;
+    const float inv = 1.0f / sum;
+    const long long o = (long long)blockIdx.x * ld;
+    for (long long j = threadIdx.x; j < ld; j += blockDim.x)
+        stx(d, io, o + j, j < cols ? (expf(row[j] - m) * inv - (j == tg ? 1.0f : 0.0f)) * scale : 0.0f);
+}
 )");
     return s;
 }
@@ -1331,64 +1368,72 @@ TensorPtr linear_cross_entropy(const TensorPtr& h0, const TensorPtr& W0, const T
         if (Wc->dtype() != hd) Wc = cast(Wc, hd);     // the weights once, in h's precision
     }
     const size_t es = dtype_size(hd);
-    // ~256 MB of float32 logits a chunk
-    if (chunk <= 0) chunk = std::max<int64_t>(64, ((int64_t)256 << 20) / std::max<int64_t>(1, V * 4));
+    // The vocabulary padded to a multiple of 64 (GPT-2's 50257 -> 50304): with
+    // an odd row length every logits row is misaligned and cuBLAS falls back
+    // to slow kernels (the output layer ran at a quarter of the speed of the
+    // model's other products). The weights get zero rows to match, so the
+    // padding's logits are 0 and are left out of the softmax; its gradient is
+    // written as 0, so dL/dh over the padded length is exact.
+    const int64_t LD = (V + 63) / 64 * 64;
+    TensorPtr Wp = Wc;                                 // already aligned: used as it is
+    if (LD > V) {
+        Wp = empty_cuda({LD, E}, hd);
+        cuda::copy_device(Wp->storage()->data(), base(Wc), (size_t)(V * E) * es);
+        cuda::memset_zero(static_cast<unsigned char*>(Wp->storage()->data()) + (size_t)(V * E) * es,
+                          (size_t)((LD - V) * E) * es);
+    }
+    Wc.reset();
+    // ~256 MB of float32 logits a chunk, in whole tiles of 128 rows
+    if (chunk <= 0) chunk = std::max<int64_t>(128, ((int64_t)256 << 20) / (LD * 4) / 128 * 128);
     chunk = std::min(chunk, std::max<int64_t>(N, 1));
 
     auto per_row = empty_cuda({N});
-    TensorPtr dh, dW, one;
+    TensorPtr dh, dW;
     if (need) {
         dh = empty_cuda({N, E});
         dW = empty_cuda({V, E});
         fill(dW->storage()->data(), V * E, 0.0f);
-        one = empty_cuda({1});
-        fill(one->storage()->data(), 1, 1.0f);
     }
+    // one logits buffer for every chunk, and in half precision one for its gradient
+    auto logits = empty_cuda({chunk, LD});
+    float* lp = static_cast<float*>(logits->storage()->data());
+    TensorPtr dl = need && half ? empty_cuda({chunk, LD}, hd) : nullptr;
     const auto* tp = static_cast<const long long*>(t->storage()->data());
     const auto* hb = static_cast<const unsigned char*>(base(h));
-    const void* wp = base(Wc);
+    const void* wp = base(Wp);
     for (int64_t r0 = 0; r0 < N; r0 += chunk) {
         const int64_t n = std::min(chunk, N - r0);
         const void* hc = hb + (size_t)r0 * E * es;
-        auto logits = empty_cuda({n, V});
-        float* lp = static_cast<float*>(logits->storage()->data());
         if (half)
-            cuda::gemm_half(false, true, (int)n, (int)V, (int)E, hd, hc, (int)E, 0, wp, (int)E, 0, lp, (int)V, 0, 1);
+            cuda::gemm_half(false, true, (int)n, (int)LD, (int)E, hd, hc, (int)E, 0, wp, (int)E, 0, lp, (int)LD, 0, 1);
         else
-            cuda::sgemm(false, true, (int)n, (int)V, (int)E, 1.0f, static_cast<const float*>(hc), (int)E,
-                        static_cast<const float*>(wp), (int)E, 0.0f, lp, (int)V);
+            cuda::sgemm(false, true, (int)n, (int)LD, (int)E, 1.0f, static_cast<const float*>(hc), (int)E,
+                        static_cast<const float*>(wp), (int)E, 0.0f, lp, (int)LD);
+        // the loss, and with gradients the logits' gradient (softmax - onehot) / N
+        // in the same pass: in place in float32, or into dl in half precision
+        void* dp = dl ? dl->storage()->data() : lp;
         {
             const void* px = lp;
             const void* pt = tp + r0;
             void* pl = static_cast<float*>(per_row->storage()->data()) + r0;
-            long long cols = V;
-            void* args[] = {&px, &pt, &pl, &cols};
-            cuda::launch(K("l_cross_entropy", LOSS_SRC()), (unsigned)n, 1, 1, 256, 1, 1, 0, args);
+            long long cols = V, ld = LD;
+            int io = !need ? -1 : !half ? 0 : hd == DType::BFloat16 ? 3 : 2;
+            float scale = 1.0f / (float)N;
+            void* args[] = {&px, &pt, &pl, &dp, &cols, &ld, &io, &scale};
+            cuda::launch(K("l_cross_entropy_ld", LOSS_SRC()), (unsigned)n, 1, 1, 256, 1, 1, 0, args);
         }
         if (!need) continue;
-        {   // the logits become their gradient, (softmax - onehot) / N, in place
-            const void* px = lp;
-            const void* pt = tp + r0;
-            const void* pg = one->storage()->data();
-            void* pd = lp;
-            long long cols = V, rows = N;
-            void* args[] = {&px, &pt, &pg, &pd, &cols, &rows};
-            cuda::launch(K("b_cross_entropy", SOFTMAX_BACK_SRC()), (unsigned)n, 1, 1, 256, 1, 1, 0, args);
-        }
         float* dhp = static_cast<float*>(dh->storage()->data()) + r0 * E;
         float* dwp = static_cast<float*>(dW->storage()->data());
         if (half) {
-            auto dl = cast(logits, hd);
-            logits.reset();
-            const void* dlp = dl->storage()->data();
             // dh rows = dl @ W;  dW += dl^T @ h rows
-            cuda::gemm_half(false, false, (int)n, (int)E, (int)V, hd, dlp, (int)V, 0, wp, (int)E, 0, dhp, (int)E, 0, 1);
-            cuda::gemm_half(true, false, (int)V, (int)E, (int)n, hd, dlp, (int)V, 0, hc, (int)E, 0, dwp, (int)E, 0, 1,
+            cuda::gemm_half(false, false, (int)n, (int)E, (int)LD, hd, dp, (int)LD, 0, wp, (int)E, 0, dhp, (int)E, 0, 1);
+            cuda::gemm_half(true, false, (int)V, (int)E, (int)n, hd, dp, (int)LD, 0, hc, (int)E, 0, dwp, (int)E, 0, 1,
                             false, 1.0f);
         } else {
-            cuda::sgemm(false, false, (int)n, (int)E, (int)V, 1.0f, lp, (int)V, static_cast<const float*>(wp),
+            cuda::sgemm(false, false, (int)n, (int)E, (int)LD, 1.0f, lp, (int)LD, static_cast<const float*>(wp),
                         (int)E, 0.0f, dhp, (int)E);
-            cuda::sgemm(true, false, (int)V, (int)E, (int)n, 1.0f, lp, (int)V, static_cast<const float*>(hc),
+            cuda::sgemm(true, false, (int)V, (int)E, (int)n, 1.0f, lp, (int)LD, static_cast<const float*>(hc),
                         (int)E, 1.0f, dwp, (int)E);
         }
     }

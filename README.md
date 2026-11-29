@@ -141,8 +141,10 @@ Memory of one step of that model, bytes requested, A100 ([tests/profile_memory.p
 large cached blocks only up to 1.25x their size.
 
 A 1.01B-parameter GPT (2048 wide, 18 layers, RoPE, context 1024) pretrains on FineWeb on one A100 80 GB at
-19k tokens/s (37% MFU, 35 GB), in resumable sessions on Modal
+20.2k tokens/s (39% MFU, 35 GB), in resumable sessions on Modal
 ([examples/pretrain_gpt.py](examples/pretrain_gpt.py), [tests/modal_pretrain.py](tests/modal_pretrain.py)).
+On the same step PyTorch 2.15 runs at 20.2k tokens/s eager and 28.8k with `torch.compile`
+([tests/profile_1b_step.py](tests/profile_1b_step.py) breaks the step down by kernel).
 
 On the CPU (Ryzen AI 7 350, MKL, against PyTorch 2.15 on the same machine; ms, forward +
 backward, [tests/bench_ops.py](tests/bench_ops.py) and the `bench_gpu_*.py --device cpu` steps):
