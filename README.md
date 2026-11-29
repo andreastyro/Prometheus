@@ -59,6 +59,7 @@ logits = model.forward_cached(token_id, cache)
 | **Losses** | MSE, MAE, Huber, BCE, cross-entropy (dense, sparse, per sequence), KL, contrastive, L1 / L2 |
 | **Training** | `SGD`, `Adam`, `AdamW`, `RMSprop`; LR schedules; `clip_grad_norm`; `autocast` and `GradScaler` |
 | **I/O** | safetensors save / load (PyTorch-compatible, Hugging Face weights), checkpoints, ONNX export, metrics |
+| **Data** | `p.datasets.mnist()` (downloaded once, cached), `p.datasets.save_image_grid()` to PNG, no extra dependencies |
 
 Initialisation matches PyTorch's defaults. As in PyTorch, `backward()` frees each node's saved
 tensors as it goes; `backward(retain_graph=True)` keeps the graph for another pass.

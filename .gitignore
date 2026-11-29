@@ -45,3 +45,6 @@ tests/assets/model.bin
 
 # OpenBLAS runtime copied next to the built module
 libopenblas.dll
+
+# downloaded by prometheus.datasets
+data/mnist/

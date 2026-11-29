@@ -181,3 +181,5 @@ def compile(fn=None, *, warmup=3):
 
 
 from .fuse import fuse, fx  # noqa: E402,F401
+
+from . import datasets  # noqa: E402,F401
