@@ -155,10 +155,11 @@ def run_prometheus():
         return t.cuda() if dev == "cuda" else t
 
     def loss_of(x, y):
+        # the output layer and the loss fused: the [tokens, vocab] logits never exist
         if amp is not None:
             with p.autocast(amp):
-                return p.cross_entropy_sparse_seq(model.forward(T(x)), T(y, True))
-        return p.cross_entropy_sparse_seq(model.forward(T(x)), T(y, True))
+                return model.forward_loss(T(x), T(y, True))
+        return model.forward_loss(T(x), T(y, True))
 
     def sync():
         if dev == "cuda":
@@ -181,7 +182,8 @@ def run_prometheus():
         return loss
 
     def peak_mb():
-        return p.cuda_memory_stats()["peak"] / 2 ** 20 if dev == "cuda" else float("nan")
+        # bytes requested, as torch.cuda.max_memory_allocated counts them
+        return p.cuda_memory_stats()["peak_requested"] / 2 ** 20 if dev == "cuda" else float("nan")
 
     def next_logits(ctx):
         p.set_grad_enabled(False)
