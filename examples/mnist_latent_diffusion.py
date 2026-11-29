@@ -16,6 +16,7 @@ labels.npy (for examples/generative_report.py), log.json, unet.safetensors.
 import argparse
 import json
 import os
+import pickle
 import time
 
 import numpy as np
@@ -32,6 +33,7 @@ ap.add_argument("--guidance", type=float, default=3.0)
 ap.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
 ap.add_argument("--out", default="build/runs/mnist_latent_diffusion")
 ap.add_argument("--seed", type=int, default=0)
+ap.add_argument("--ckpt-every", type=int, default=1000, help="checkpoint period; a rerun resumes from the last one")
 args = ap.parse_args()
 os.makedirs(args.out, exist_ok=True)
 rng = np.random.RandomState(args.seed)
@@ -87,8 +89,31 @@ ddpm = DDPM(net, NoiseSchedule(1000), device=dev)
 print("latent DiffusionUNet: %d parameters" % net.num_parameters())
 
 log = {"args": vars(args), "train": []}
-t0, avg = time.time(), None
-for step in range(1, args.steps + 1):
+t0, avg, start = time.time(), None, 1
+ckpt = os.path.join(args.out, "ckpt")
+if os.path.exists(ckpt + ".pkl"):          # resume: weights, Adam moments, EMA, data order, log
+    with open(ckpt + ".pkl", "rb") as f:
+        st = pickle.load(f)
+    for dst, src in zip(params, p.load_model(ckpt + "_unet.safetensors")):
+        dst.copy_from(src)
+    opt.load_state(ckpt + "_adam.bin")
+    ema.shadow, ema.n = st["ema"], st["ema_n"]
+    rng.set_state(st["rng"])
+    log, avg, start = st["log"], st["avg"], st["step"] + 1
+    t0 -= st["seconds"]
+    print("resumed from step %d" % st["step"])
+
+
+def save_ckpt(step):
+    p.save_model(ckpt + "_unet.safetensors", params)
+    opt.save_state(ckpt + "_adam.bin")
+    with open(ckpt + ".tmp", "wb") as f:
+        pickle.dump({"step": step, "ema": ema.shadow, "ema_n": ema.n, "rng": rng.get_state(), "log": log,
+                     "avg": avg, "seconds": time.time() - t0}, f)
+    os.replace(ckpt + ".tmp", ckpt + ".pkl")
+
+
+for step in range(start, args.steps + 1):
     opt.lr = args.lr * min(1.0, step / 200)
     idx = rng.randint(0, len(z_train), args.batch)
     loss = ddpm.loss(z_train[idx], y=y_train[idx].astype(np.int64), rng=rng)
@@ -102,6 +127,8 @@ for step in range(1, args.steps + 1):
     if step % 100 == 0:
         log["train"].append([step, avg])
         print("step %5d  noise MSE %.4f  (%.0f s)" % (step, avg, time.time() - t0), flush=True)
+    if step % args.ckpt_every == 0 and step < args.steps:
+        save_ckpt(step)
 log["seconds"] = time.time() - t0
 
 with ema.applied():
