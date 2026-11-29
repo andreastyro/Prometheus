@@ -162,6 +162,49 @@ def scatter(xy, labels, title):
     return "".join(svg)
 
 
+def tsne(x, perplexity=30.0, iters=600, seed=0):
+    """Exact t-SNE (van der Maaten and Hinton, 2008) in numpy, for a few thousand points: keeps
+    each point's nearest neighbours near it in 2-D, which a linear projection (PCA) cannot."""
+    n = len(x)
+    d = np.maximum(((x[:, None] - x[None]) ** 2).sum(-1), 0)
+    P = np.zeros((n, n))
+    for i in range(n):                                   # binary search for each point's bandwidth
+        lo, hi, beta = 0.0, np.inf, 1.0
+        di = np.delete(d[i], i)
+        for _ in range(50):
+            w = np.exp(-(di - di.min()) * beta)
+            q = w / w.sum()
+            H = -(q * np.log(q + 1e-12)).sum()
+            if abs(H - np.log(perplexity)) < 1e-4:
+                break
+            if H > np.log(perplexity):
+                lo, beta = beta, beta * 2 if hi == np.inf else (beta + hi) / 2
+            else:
+                hi, beta = beta, (beta + lo) / 2
+        P[i, np.arange(n) != i] = q
+    P = np.maximum((P + P.T) / (2 * n), 1e-12)
+    y = np.random.RandomState(seed).standard_normal((n, 2)) * 1e-4
+    v, gains = np.zeros_like(y), np.ones_like(y)
+    for it in range(iters):
+        num = 1.0 / (1.0 + ((y[:, None] - y[None]) ** 2).sum(-1))
+        np.fill_diagonal(num, 0)
+        Q = np.maximum(num / num.sum(), 1e-12)
+        PQ = (P * (12.0 if it < 100 else 1.0) - Q) * num          # early exaggeration for the first 100
+        g = 4 * (PQ.sum(1)[:, None] * y - PQ @ y)
+        gains = np.where(np.sign(g) != np.sign(v), gains + 0.2, gains * 0.8).clip(0.01)
+        v = (0.5 if it < 250 else 0.8) * v - 200.0 * gains * g
+        y += v
+        y -= y.mean(0)
+    return y
+
+
+def knn_agreement(z, labels, k=5):
+    d = ((z[:, None] - z[None]) ** 2).sum(-1)
+    np.fill_diagonal(d, np.inf)
+    nn = np.argsort(d, 1)[:, :k]
+    return float(np.mean([np.bincount(labels[r], minlength=10).argmax() == l for r, l in zip(nn, labels)]))
+
+
 def load(name):
     d = os.path.join(RUNS, name)
     f = os.path.join(d, "log.json")
@@ -183,12 +226,13 @@ if log:
     p.set_grad_enabled(False)
     z = rng.standard_normal((500, log["args"]["latent"], 8, 8)).astype(np.float32)
     s = 1 / (1 + np.exp(-np.concatenate([arr(vae.decode(T(z[i:i + 100]))) for i in range(0, 500, 100)])))
-    # the latent space: 3000 test digits encoded (their means), flattened to 256 numbers, projected on the top 2 principal axes
-    mu = np.concatenate([arr(vae.encode(T(x_test[i:i + 500]))[0]) for i in range(0, 3000, 500)]).reshape(3000, -1)
-    mu -= mu.mean(0)
-    _, sv, vt = np.linalg.svd(mu, full_matrices=False)
-    latent_map = scatter(mu @ vt[:2].T, y_test[:3000], "VAE latent space: 3,000 test digits, top 2 principal axes")
-    explained = float((sv[:2] ** 2).sum() / (sv ** 2).sum())
+    # the latent space: 2000 test digits encoded (their means), flattened to 256 numbers, laid out in 2-D with t-SNE
+    mu = np.concatenate([arr(vae.encode(T(x_test[i:i + 500]))[0]) for i in range(0, 2000, 500)]).reshape(2000, -1)
+    lab = y_test[:2000]
+    emb = tsne(mu.astype(np.float64))
+    latent_map = scatter(emb, lab, "VAE latent space: 2,000 test digits (t-SNE)")
+    agree = (knn_agreement(mu, lab), knn_agreement(emb, lab))
+    results["vae_latent_knn"] = {"latent_256d": agree[0], "tsne_2d": agree[1]}
     p.set_grad_enabled(True)
     results["vae"] = sc = score(s)
     results["vae"]["test_nll_bound"] = t[1] + t[2]
@@ -202,14 +246,15 @@ something we can <em>sample</em> from: decoding random N(0, 1) draws gives new d
 <figure>%s<figcaption>New digits: random latents from N(0, 1), decoded.</figcaption></figure></div>
 <div class="row"><figure>%s<figcaption>Interpolation: each row walks the latent space in a straight line between two real digits.</figcaption></figure>
 <figure>%s%s<figcaption>What the samples look like to the judge (digit counts).</figcaption></figure></div>
-<div class="row"><figure>%s<figcaption>The latent space. Each dot is a test digit's latent, flattened from 4×8×8 and projected
-to 2-D with PCA (these two axes hold %.0f%% of the variance), coloured by its true label. The VAE was never told the labels:
-digits that look alike end up near each other on their own. Overlaps (4/9, 3/5/8) are the digits people confuse too.</figcaption></figure></div>""" % (
+<div class="row"><figure>%s<figcaption>The latent space. Each dot is a test digit's 4×8×8 latent, laid out in 2-D with t-SNE
+(which keeps each point's nearest neighbours close) and coloured by its true label. The VAE was never told the labels, yet
+digits of the same kind cluster on their own: a digit's 5 nearest latents share its label %.0f%% of the time (%.0f%% in
+this 2-D map). The overlaps, 4 with 9 and 3 with 5 and 8, are the digits people confuse too.</figcaption></figure></div>""" % (
         t[1] + t[2], t[1], t[2], sc["confidence"], judge["confidence"], log["seconds"],
         img(os.path.join(d, "reconstructions.png")), img(os.path.join(d, "samples.png")),
         img(os.path.join(d, "interpolation.png")),
         curve([[[a, b] for a, b, _, _ in tr], [[a, c] for a, _, c, _ in tr]], ["reconstruction", "KL"],
-              "training loss (nats per image)"), bars(sc["classes"]), latent_map, 100 * explained)))
+              "training loss (nats per image)"), bars(sc["classes"]), latent_map, 100 * agree[0], 100 * agree[1])))
 
 d, log = load("mnist_diffusion")
 if log:
