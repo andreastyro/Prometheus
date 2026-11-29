@@ -233,7 +233,7 @@ class DDPM:
         return u + guidance * (c - u)
 
     def sample(self, n, shape, method="ddpm", steps=None, y=None, guidance=0.0, clip=1.0,
-               rng=np.random, frames=0):
+               rng=np.random, frames=0, snapshot="x"):
         """Generate n samples of `shape` (C, H, W) from pure noise.
 
         ddpm  the full T-step reverse chain; each step removes the predicted
@@ -242,7 +242,10 @@ class DDPM:
               `steps` steps -- each step estimates x0, then re-noises it to the
               next (lower) level. Same network, 20x fewer calls.
         clip  bound for the x0 estimate (pixels in [-1, 1]); None for latents.
-        frames  also return this many snapshots of x along the way.
+        frames  also return this many snapshots along the way: of x itself
+              (snapshot="x"), or of the network's current guess of the final
+              image (snapshot="x0"), which shows the coarse shape being
+              decided first and the detail last.
         Returns x (and the snapshots) as numpy.
         """
         p.set_grad_enabled(False)
@@ -275,7 +278,7 @@ class DDPM:
                     x = np.sqrt(ab_prev) * x0 + np.sqrt(1 - ab_prev) * eps
                 x = x.astype(np.float32)
                 if k in keep:
-                    snaps.append(x.copy())
+                    snaps.append(x.copy() if snapshot == "x" else x0.astype(np.float32))
             return (x, snaps) if frames else x
         finally:
             p.set_grad_enabled(True)

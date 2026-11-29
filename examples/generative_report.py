@@ -142,6 +142,26 @@ def bars(classes):
         for d, c in enumerate(classes)) + "</div>"
 
 
+DIGIT_COLOURS = ["#2f6fdb", "#d9822b", "#2a9d5c", "#c4384a", "#8a5cd1", "#8c6239", "#d45fa8", "#6b6b66", "#a3a12a", "#1f9fb4"]
+
+
+def scatter(xy, labels, title):
+    """Inline SVG scatter plot, one colour per digit, each digit's label at its centre."""
+    w, h, m = 520, 420, 20
+    lo, hi = np.percentile(xy, 0.5, 0), np.percentile(xy, 99.5, 0)
+    pt = lambda v: (m + (v[0] - lo[0]) / (hi[0] - lo[0]) * (w - 2 * m), h - m - (v[1] - lo[1]) / (hi[1] - lo[1]) * (h - 2 * m - 20))
+    svg = ['<svg viewBox="0 0 %d %d" class="chart"><text x="%d" y="18" class="t">%s</text>' % (w, h, m, title)]
+    for v, c in zip(xy, labels):
+        x, y = pt(v)
+        if m <= x <= w - m and 24 <= y <= h - m:
+            svg.append('<circle cx="%.1f" cy="%.1f" r="1.8" fill="%s" fill-opacity="0.55"/>' % (x, y, DIGIT_COLOURS[c]))
+    for d in range(10):
+        x, y = pt(np.median(xy[labels == d], 0))
+        svg.append('<text x="%.1f" y="%.1f" class="d" fill="%s">%d</text>' % (x, y + 6, DIGIT_COLOURS[d], d))
+    svg.append("</svg>")
+    return "".join(svg)
+
+
 def load(name):
     d = os.path.join(RUNS, name)
     f = os.path.join(d, "log.json")
@@ -163,6 +183,12 @@ if log:
     p.set_grad_enabled(False)
     z = rng.standard_normal((500, log["args"]["latent"], 8, 8)).astype(np.float32)
     s = 1 / (1 + np.exp(-np.concatenate([arr(vae.decode(T(z[i:i + 100]))) for i in range(0, 500, 100)])))
+    # the latent space: 3000 test digits encoded (their means), flattened to 256 numbers, projected on the top 2 principal axes
+    mu = np.concatenate([arr(vae.encode(T(x_test[i:i + 500]))[0]) for i in range(0, 3000, 500)]).reshape(3000, -1)
+    mu -= mu.mean(0)
+    _, sv, vt = np.linalg.svd(mu, full_matrices=False)
+    latent_map = scatter(mu @ vt[:2].T, y_test[:3000], "VAE latent space: 3,000 test digits, top 2 principal axes")
+    explained = float((sv[:2] ** 2).sum() / (sv ** 2).sum())
     p.set_grad_enabled(True)
     results["vae"] = sc = score(s)
     results["vae"]["test_nll_bound"] = t[1] + t[2]
@@ -175,17 +201,30 @@ something we can <em>sample</em> from: decoding random N(0, 1) draws gives new d
 <div class="row"><figure>%s<figcaption>Reconstructions: rows 1 and 3 are real test digits, rows 2 and 4 the VAE's reconstructions.</figcaption></figure>
 <figure>%s<figcaption>New digits: random latents from N(0, 1), decoded.</figcaption></figure></div>
 <div class="row"><figure>%s<figcaption>Interpolation: each row walks the latent space in a straight line between two real digits.</figcaption></figure>
-<figure>%s%s<figcaption>What the samples look like to the judge (digit counts).</figcaption></figure></div>""" % (
+<figure>%s%s<figcaption>What the samples look like to the judge (digit counts).</figcaption></figure></div>
+<div class="row"><figure>%s<figcaption>The latent space. Each dot is a test digit's latent, flattened from 4×8×8 and projected
+to 2-D with PCA (these two axes hold %.0f%% of the variance), coloured by its true label. The VAE was never told the labels:
+digits that look alike end up near each other on their own. Overlaps (4/9, 3/5/8) are the digits people confuse too.</figcaption></figure></div>""" % (
         t[1] + t[2], t[1], t[2], sc["confidence"], judge["confidence"], log["seconds"],
         img(os.path.join(d, "reconstructions.png")), img(os.path.join(d, "samples.png")),
         img(os.path.join(d, "interpolation.png")),
         curve([[[a, b] for a, b, _, _ in tr], [[a, c] for a, _, c, _ in tr]], ["reconstruction", "KL"],
-              "training loss (nats per image)"), bars(sc["classes"]))))
+              "training loss (nats per image)"), bars(sc["classes"]), latent_map, 100 * explained)))
 
 d, log = load("mnist_diffusion")
 if log:
     sc = results["diffusion"] = score(np.load(os.path.join(d, "samples.npy")))
     prog = sorted(f for f in os.listdir(d) if f.startswith("progress_"))
+    from prometheus.models import DDPM, DiffusionUNet, NoiseSchedule
+    net = DiffusionUNet(1, log["args"]["base"], (1, 2, 2))
+    for dst, src in zip(net.parameters(), p.load_model(os.path.join(d, "unet.safetensors"))):
+        dst.copy_from(src)
+    dd = DDPM(net, NoiseSchedule(log["args"]["T"], log["args"]["schedule"]))
+    # DDIM is deterministic, so the same seed gives the same path twice: once showing x_t, once the guess of x0
+    _, xs = dd.sample(6, (1, 32, 32), "ddim", steps=50, rng=np.random.RandomState(7), frames=10)
+    _, x0s = dd.sample(6, (1, 32, 32), "ddim", steps=50, rng=np.random.RandomState(7), frames=10, snapshot="x0")
+    rows = [r for i in range(6) for r in (np.stack(xs, 1)[i], np.stack(x0s, 1)[i])]
+    p.datasets.save_image_grid(np.clip((np.concatenate(rows) + 1) / 2, 0, 1), os.path.join(d, "x0_guesses.png"), nrow=10)
     sections.append(("Diffusion (DDPM) in pixel space", """
 <p>Noise is added to real digits over 1,000 steps until nothing is left; a UNet that is told the step learns to predict the noise
 (a plain MSE). To generate, start from pure noise and remove the predicted noise step by step. DDPM takes all 1,000 steps;
@@ -194,12 +233,16 @@ DDIM takes 50 deterministic ones with the same network.</p>
 <div><b>%d / 10</b><small>digits it generates<br>(no class collapse)</small></div>
 <div><b>%.0f s / %.0f s</b><small>64 samples: DDPM 1000 steps / DDIM 50</small></div><div><b>%.0f min</b><small>training, CPU</small></div></div>
 <div class="row"><figure class="wide">%s<figcaption>Denoising: each row is one sample, from pure noise (left) to a digit (right).</figcaption></figure></div>
+<div class="row"><figure class="wide">%s<figcaption>What the network is thinking. Pairs of rows follow one sample along
+50 DDIM steps (left to right): the top row is the noisy image x<sub>t</sub>, the row under it the network's guess, at that
+moment, of the finished digit (x<sub>0</sub>). The guess is a blurry average early on, the digit's identity and overall shape
+are settled within the first third, and the rest of the steps sharpen the strokes: coarse to fine.</figcaption></figure></div>
 <div class="row"><figure>%s<figcaption>DDPM samples (1,000 steps).</figcaption></figure><figure>%s<figcaption>DDIM samples (50 steps).</figcaption></figure></div>
 <div class="row"><figure>%s<figcaption>Noise-prediction loss.</figcaption></figure><figure>%s<figcaption>Digit counts over 500 samples.</figcaption></figure></div>
 <div class="row">%s</div>""" % (
         sc["confidence"], judge["confidence"], sum(1 for c in sc["classes"] if c >= 10),
         log["ddpm_seconds"], log["ddim_seconds"], log["seconds"] / 60,
-        img(os.path.join(d, "denoising.png")), img(os.path.join(d, "samples_ddpm.png")),
+        img(os.path.join(d, "denoising.png")), img(os.path.join(d, "x0_guesses.png")), img(os.path.join(d, "samples_ddpm.png")),
         img(os.path.join(d, "samples_ddim.png")),
         curve([log["train"]], ["noise MSE"], "training loss"), bars(sc["classes"]),
         "".join('<figure class="small">%s<figcaption>after %d steps</figcaption></figure>'
@@ -235,7 +278,7 @@ main{max-width:1060px;margin:0 auto;padding:32px 16px 64px}h1{font-size:26px;mar
 figure img{image-rendering:pixelated;width:320px;max-width:100%%;border-radius:6px;display:block}figure.wide img{width:640px}figure.small img{width:150px}
 figcaption{color:var(--mut);font-size:13px;max-width:330px;margin-top:6px}figure.wide figcaption{max-width:640px}
 .chart{width:520px;max-width:100%%;background:var(--card);border:1px solid var(--line);border-radius:10px}
-.chart .g{stroke:var(--line)}.chart .l{fill:var(--mut);font-size:11px}.chart .t{fill:var(--fg);font-size:13px}
+.chart .g{stroke:var(--line)}.chart .l{fill:var(--mut);font-size:11px}.chart .t{fill:var(--fg);font-size:13px}.chart .d{font-size:20px;font-weight:700;text-anchor:middle;paint-order:stroke;stroke:var(--card);stroke-width:4px}
 .bars{display:flex;gap:6px;align-items:flex-end;height:90px;margin-top:12px}.bars div{display:flex;flex-direction:column;align-items:center;gap:4px}
 .bars span{width:22px;background:var(--a);border-radius:3px 3px 0 0}.bars b{font-size:12px;color:var(--mut);font-weight:500}
 </style></head><body><main><h1>Generative models, from scratch</h1>

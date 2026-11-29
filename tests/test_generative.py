@@ -110,6 +110,9 @@ def test_samplers():
     check("DDPM recovers the data point", np.abs(x - target).max() < 1e-3, "max error %.1e" % np.abs(x - target).max())
     x, frames = d.sample(2, (1, 4, 4), "ddim", steps=10, frames=5)
     check("snapshots along the way", len(frames) == 5 and frames[0].shape == (2, 1, 4, 4))
+    _, guesses = d.sample(2, (1, 4, 4), "ddim", steps=10, frames=5, snapshot="x0")
+    check("x0 snapshots: the guess is the data point from the first step",
+          np.abs(guesses[0] - target).max() < 1e-4 and np.abs(frames[0] - target).max() > 0.1)
 
 
 def test_unet():
