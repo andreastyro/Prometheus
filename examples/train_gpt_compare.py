@@ -43,6 +43,7 @@ ap.add_argument("--warmup", type=int, default=100)
 ap.add_argument("--weight-decay", type=float, default=0.1)
 ap.add_argument("--clip", type=float, default=1.0)
 ap.add_argument("--amp", choices=["none", "bf16"], default="none")
+ap.add_argument("--compile", action="store_true", help="PyTorch's model and loss under torch.compile (compile time counts in the wall time)")
 ap.add_argument("--eval-every", type=int, default=200)
 ap.add_argument("--eval-batches", type=int, default=20)
 ap.add_argument("--log-every", type=int, default=50)
@@ -260,10 +261,16 @@ def run_torch():
     def T(a):
         return torch.tensor(a, device=device)
 
-    def loss_of(x, y):
+    def model_loss(i, t):
         with torch.autocast(dev, dtype=torch.bfloat16, enabled=amp):
-            logits = model(T(x))
-        return F.cross_entropy(logits.float().view(-1, VOCAB), T(y).view(-1))
+            logits = model(i)
+        return F.cross_entropy(logits.float().view(-1, VOCAB), t.view(-1))
+
+    # compiled together, the output layer and the loss can fuse
+    fused_loss = torch.compile(model_loss) if args.compile else model_loss
+
+    def loss_of(x, y):
+        return fused_loss(T(x), T(y))
 
     def sync():
         if dev == "cuda":
@@ -295,7 +302,7 @@ def run_torch():
         torch.save(model.state_dict(), path + ".pt")
         return path + ".pt"
 
-    return train("torch", step, evaluate, sync, peak_mb, next_logits, save)
+    return train("torch.compile" if args.compile else "torch", step, evaluate, sync, peak_mb, next_logits, save)
 
 
 # ── the loop both share ─────────────────────────────────────────────────────

@@ -125,8 +125,11 @@ identical weights, batches and AdamW settings: WikiText-2, 3,000 steps of 32×25
 |---|---|---|---|---|
 | Prometheus (`forward_loss`) | **4.101** | **540k** | **47 s** | **1.1 GB** |
 | PyTorch eager | 4.101 | 309k | 82 s | 5.3 GB |
+| PyTorch `torch.compile` | 4.101 | **796k** | **42 s** | 2.1 GB |
 
-The two loss curves agree to 0.002 at every evaluation. Peak memory is the bytes requested at the
+The loss curves agree to 0.002 at every evaluation. `torch.compile` (model and loss compiled
+together, its compile time included in the wall time) is 1.5x faster than Prometheus on this small
+model; Prometheus needs half its memory. Peak memory is the bytes requested at the
 run's high point, counted the same way for both (`torch.cuda.max_memory_allocated`). Before the
 memory work below the same run took 9.5 GB.
 
