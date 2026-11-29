@@ -1,7 +1,7 @@
 """Pretraining sessions on Modal: examples/pretrain_gpt.py on an A100 80 GB,
 checkpoints and data on a volume, so each session continues the last.
 
-    modal run --detach tests/modal_pretrain.py --hours 7          # a session (keeps going if you disconnect)
+    modal run --detach tests/modal_pretrain.py --hours 7          # a session; returns at once, runs on Modal
     modal run --detach tests/modal_pretrain.py --hours 1 --extra "--decay 2000"
     modal app logs prometheus-pretrain                            # watch it
     modal volume get prometheus-pretrain gpt1b/checkpoint/model.safetensors .
@@ -72,4 +72,8 @@ def session(hours: float, extra: str, name: str):
 @app.local_entrypoint()
 def main(hours: float = 1.0, extra: str = "", name: str = "gpt1b"):
     assert 0 < hours <= 23.5
-    session.with_options(timeout=int((hours + 0.5) * 3600)).remote(hours, extra, name)
+    # handed to Modal and left: with `modal run --detach` the spawned call keeps
+    # running after this exits, so nothing on this machine can cancel it (a
+    # client killed while waiting on .remote() sent a cancel and stopped a session)
+    call = session.with_options(timeout=int((hours + 0.5) * 3600)).spawn(hours, extra, name)
+    print("started %s for %.2f h; watch: modal app logs prometheus-pretrain" % (call.object_id, hours))
