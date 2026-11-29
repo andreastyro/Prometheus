@@ -89,6 +89,29 @@ class Model:
                     out.append(t)
         return out
 
+    def modules(self):
+        """Every library layer inside, recursing into nested Models and holders."""
+        for _, layer in self._layers:
+            if hasattr(layer, "_layers"):
+                yield from layer.modules()
+            elif hasattr(layer, "sublayers"):
+                yield from layer.sublayers()
+            else:
+                yield layer
+
+    def to(self, device):
+        """Move every parameter to `device` (p.cpu or p.cuda) in place; returns self."""
+        for m in self.modules():
+            if hasattr(m, "to"):
+                m.to(device)
+        return self
+
+    def cuda(self):
+        return self.to(p.cuda)
+
+    def cpu(self):
+        return self.to(p.cpu)
+
     def num_parameters(self):
         return sum(t.num_el() for t in self.parameters())
 

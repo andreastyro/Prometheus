@@ -59,6 +59,7 @@ logits = model.forward_cached(token_id, cache)
 | **Losses** | MSE, MAE, Huber, BCE, cross-entropy (dense, sparse, per sequence), KL, contrastive, L1 / L2 |
 | **Training** | `SGD`, `Adam`, `AdamW`, `RMSprop`; LR schedules; `clip_grad_norm`; `autocast` and `GradScaler` |
 | **I/O** | safetensors save / load (PyTorch-compatible, Hugging Face weights), checkpoints, ONNX export, metrics |
+| **Generative** | `prometheus.models`: `ConvVAE` and `gaussian_kl` (the ELBO's KL), `DiffusionUNet` (timestep- and class-conditioned), `NoiseSchedule` (linear, cosine), `DDPM` with DDPM and DDIM sampling and classifier-free guidance, `EMA` weights |
 | **Data** | `p.datasets.mnist()` (downloaded once, cached), `p.datasets.save_image_grid()` to PNG, no extra dependencies |
 
 Initialisation matches PyTorch's defaults. As in PyTorch, `backward()` frees each node's saved
@@ -222,6 +223,10 @@ NVRTC and cuBLAS, Turing onward with CUDA 13; bfloat16 and TF32 on compute
 | [gpt_generate.py](examples/gpt_generate.py) / [gpt_chat.py](examples/gpt_chat.py) | Text from a saved GPT, on the command line or in a window |
 | [pretrain_gpt.py](examples/pretrain_gpt.py) | Pretraining on FineWeb in resumable sessions (checkpoints, warmup-stable-decay schedule) |
 | [plot_training.py](examples/plot_training.py) | An offline dashboard of a run: loss, learning rate, speed, progress, the model diagram |
+| [mnist_vae.py](examples/mnist_vae.py) | A convolutional VAE: reconstructions, new digits from N(0, 1), latent interpolation |
+| [mnist_diffusion.py](examples/mnist_diffusion.py) | DDPM in pixel space: digits from pure noise, DDPM and DDIM sampling |
+| [mnist_latent_diffusion.py](examples/mnist_latent_diffusion.py) | Stable Diffusion's recipe at small scale: class-conditional diffusion in the VAE's latent space, with guidance |
+| [generative_report.py](examples/generative_report.py) | The three runs on one page, samples scored by a CNN trained on real digits |
 
 ## Layout
 

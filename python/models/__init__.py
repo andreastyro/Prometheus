@@ -26,7 +26,8 @@ from .gan import GAN, Discriminator, Generator
 from .mlp import CNN, MLP
 from .resnet import ResNet
 from .unet import UNet
-from .vae import VAE
+from .vae import VAE, ConvVAE, gaussian_kl
+from .diffusion import DDPM, EMA, DiffusionUNet, NoiseSchedule, timestep_embedding
 
 __all__ = [
     "Model",
@@ -38,6 +39,13 @@ __all__ = [
     "ResNet",
     "UNet",
     "VAE",
+    "ConvVAE",
+    "gaussian_kl",
+    "DiffusionUNet",
+    "NoiseSchedule",
+    "DDPM",
+    "EMA",
+    "timestep_embedding",
     "GAN",
     "Generator",
     "Discriminator",
