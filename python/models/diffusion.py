@@ -225,14 +225,16 @@ class DDPM:
 
     def _eps(self, x, t, y, guidance):
         tt = np.full(x.shape[0], t)
-        if y is None or not guidance:
-            return np.array(self.net.forward(self._t(x), tt, y).numpy()).reshape(x.shape)
-        # classifier-free guidance: push away from the unconditional prediction
-        c = np.array(self.net.forward(self._t(x), tt, y).numpy()).reshape(x.shape)
-        u = np.array(self.net.forward(self._t(x), tt, None).numpy()).reshape(x.shape)
+        run = lambda lab: np.array(self.net.forward(self._t(x), tt, lab).numpy()).reshape(x.shape)
+        if y is None or guidance == 1.0:
+            return run(y)                       # unconditional model, or the plain conditional one
+        if guidance == 0.0:
+            return run(None)                    # the label ignored
+        # classifier-free guidance: u + w (c - u); w > 1 pushes away from the unconditional prediction
+        c, u = run(y), run(None)
         return u + guidance * (c - u)
 
-    def sample(self, n, shape, method="ddpm", steps=None, y=None, guidance=0.0, clip=1.0,
+    def sample(self, n, shape, method="ddpm", steps=None, y=None, guidance=1.0, clip=1.0,
                rng=np.random, frames=0, snapshot="x"):
         """Generate n samples of `shape` (C, H, W) from pure noise.
 

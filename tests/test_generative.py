@@ -126,6 +126,12 @@ def test_unet():
     check("output has the input's shape", a.shape == (2, 1, 16, 16))
     check("the step changes the prediction", np.abs(a - b).max() > 1e-4)
     check("the label changes the prediction", np.abs(a - c).max() > 1e-4)
+    d = DDPM(net, NoiseSchedule(100))
+    lab = np.array([3, 3])
+    same = lambda **k: d.sample(2, (1, 16, 16), "ddim", steps=4, rng=np.random.RandomState(0), **k)
+    check("guidance 0 is the unconditional model, 1 the conditional one",
+          np.abs(same(y=lab, guidance=0.0) - same()).max() < 1e-6 and
+          np.abs(same(y=lab, guidance=1.0) - same(y=lab, guidance=0.0)).max() > 1e-5)
     # overfit one batch: the noise-prediction loss falls
     net = DiffusionUNet(1, 16, (1, 2))
     d = DDPM(net, NoiseSchedule(100))
