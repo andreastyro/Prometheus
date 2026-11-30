@@ -228,6 +228,14 @@ NVRTC and cuBLAS, Turing onward with CUDA 13; bfloat16 and TF32 on compute
 | [mnist_latent_diffusion.py](examples/mnist_latent_diffusion.py) | Stable Diffusion's recipe at small scale: class-conditional diffusion in the VAE's latent space, with guidance |
 | [generative_report.py](examples/generative_report.py) | The three runs on one page, samples scored by a CNN trained on real digits |
 
+Phase 18 results on a laptop CPU (MNIST, 32×32), scored by a CNN that reads real test digits at 97.9% accuracy and 0.97 mean confidence:
+
+| Model | Training | Judge confidence on 500 samples | Notes |
+|---|---|---|---|
+| ConvVAE, samples from N(0, 1) | 16 min | 0.70 | test negative ELBO 107.4 nats; the latent space clusters by digit unprompted (5-NN label agreement 92%) |
+| Pixel DDPM (0.87M parameters, 8k steps) | 82 min | 0.85 | all ten digits generated; DDIM in 50 steps vs DDPM's 1,000 (7 s vs 140 s for 64) |
+| Latent diffusion, class-conditional (2.1M, 10k steps) | 61 min | **0.99** | the digit asked for in **99.6%** of samples at guidance 3; 100 samples in 6.9 s |
+
 ## Layout
 
 ```
